@@ -15,12 +15,15 @@ reviewing the new branch tip.
 - The Pi has Python 3.11 on `PATH`, uv on `PATH` or in `~/.local/bin/uv`, Bash,
   Git, curl, tar, GNU coreutils and flock. The deploy user has noninteractive
   sudo access for the existing `ai-gateway` systemd service and its managed
-  `10-deploy-runtime-env.conf` drop-in. Before stopping the service, the script
-  validates sudo without a cached credential and checks the exact systemd and
-  drop-in commands required for cutover and rollback. A denied check aborts
-  before the service is stopped. The service must be able to traverse the
-  deploy user's private release directory. An existing service running as the
-  deploy user or as root can use it.
+  `10-deploy-runtime-env.conf` drop-in. Cutover and rollback require a
+  demonstrably passwordless rule for each exact command they will run as root.
+  This includes `systemctl stop/start/is-active ai-gateway`, `systemctl
+  daemon-reload` and, as needed, the managed drop-in backup, directory creation,
+  installation, restoration or removal. Sudo invocations use `-n -k` to avoid
+  prompts and ignore a cached credential. Policy checks run before the service
+  is stopped. The service must be able to traverse the deploy user's private
+  release directory. An existing service running as the deploy user or as root
+  can use it.
 - Before a separately approved Pi exercise, check architecture, libc, available
   RAM, current service memory and free disk space while the service is running.
 
@@ -51,6 +54,29 @@ reviewing the new branch tip.
 
   This checks wheel availability and compatibility tags. Use the approved Pi
   exercise to confirm real startup and resource usage.
+
+### Inspect sudo authorization without changing service state
+
+From the deploy account, inspect the exact command named in a preflight error.
+These example queries neither run the command nor refresh sudo credentials.
+
+```sh
+LC_ALL=C sudo -n -k -ll -u root -- systemctl stop ai-gateway
+LC_ALL=C sudo -n -k -ll
+```
+
+On Debian Bookworm, a successful command-specific listing prints only the
+resolved command and arguments. The script also checks the ordered verbose
+local sudoers listing for an effective `Options: !authenticate` rule. Newer
+sudo versions can include the matching entry and the `Matched:` line in the
+command-specific listing. Bookworm's fallback accepts literal executable paths
+and simple argument globs and aborts when it cannot determine the effective
+rule, for example with an overlapping unsupported expression or scoped Defaults.
+
+With mixed `PASSWD` and `NOPASSWD` entries, `sudo -n -k -v` can fail because
+Debian's default `verifypw=all` applies to global credential validation.
+Inspect the rule for each reported command. A path-only listing or an existing
+credential cache is insufficient evidence that the command is passwordless.
 
 ## Approved manual deployment
 

@@ -13,6 +13,7 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/deploy.sh"
 
 MOCK = r'''
+import fnmatch
 import json
 import os
 from pathlib import Path
@@ -35,19 +36,64 @@ def record(event):
         print(event, file=handle)
 
 if command == "sudo":
-    assert args.pop(0) == "-n"
-    if args == ["-k", "-v"]:
-        if denied == "validate":
-            print("sudo: a password is required", file=sys.stderr)
-            sys.exit(1)
-        sys.exit(0)
-    listing = args[:2] == ["-l", "--"]
-    if listing:
-        args = args[2:]
-    if denied and " ".join(args).startswith(denied):
+    # A mixed policy permits listing even when a particular command requires
+    # authentication. Requiring -k on listings and execution models a session
+    # where in-scope operations cannot borrow a cached credential.
+    assert args[:2] == ["-n", "-k"]
+    args = args[2:]
+    if args == ["-v"]:
+        print("sudo: a password is required", file=sys.stderr)
         sys.exit(1)
-    if listing:
+
+    detail = os.environ["DEPLOY_TEST_SUDO_DETAIL"]
+    rejected = os.environ["DEPLOY_TEST_SUDO_REJECTION"]
+    rules = [
+        ("authenticate", ["ALL"]),
+        ("!authenticate", [
+            "/usr/bin/systemctl stop ai-gateway", "/usr/bin/systemctl start ai-gateway",
+            "/usr/bin/systemctl is-active ai-gateway", "/usr/bin/systemctl daemon-reload",
+            "/usr/bin/cp -a -- *", "/usr/bin/cp -a --remove-destination -- *",
+            "/usr/bin/mkdir -p -- *", "/usr/bin/install -m 0644 -- *", "/usr/bin/rm -- *",
+        ]),
+    ]
+    if rejected in {"password", "ambiguous"}:
+        spec = "/usr/bin/" + denied + "*"
+        if rejected == "ambiguous":
+            spec = spec[:-2] + "[[:print:]]"
+        rules.append(("authenticate", [spec]))
+
+    def entry(option, specs, source=""):
+        return (f"Sudoers entry:{source}\n    RunAsUsers: root\n    Options: {option}\n"
+                "    Commands:\n" + "\n".join("\t" + spec for spec in specs))
+
+    if args == ["-ll"]:
+        assert not detail
+        print("User deploy may run the following commands on fixture:\n")
+        print("\n\n".join(entry(option, specs) for option, specs in rules))
         sys.exit(0)
+
+    listing = args[:1] == ["-ll"]
+    if listing:
+        args = args[1:]
+    assert args[:3] == ["-u", "root", "--"]
+    args = args[3:]
+    command_line = " ".join(args)
+    if denied and command_line.startswith(denied) and rejected == "denied":
+        sys.exit(1)
+    matched = "/usr/bin/" + command_line
+    if listing:
+        if detail:
+            for option, specs in reversed(rules):
+                spec = next((spec for spec in specs if spec == "ALL" or fnmatch.fnmatchcase(matched, spec)), None)
+                if spec:
+                    print(entry(option, [spec], " /etc/sudoers.d/deploy"))
+                    print(f"    Matched: {matched}")
+                    break
+        else:
+            print(matched)
+        sys.exit(0)
+    if denied and command_line.startswith(denied):
+        raise AssertionError(f"Attempted to execute without non-cached authorization: {command_line}")
     os.execvp(args[0], args)
 elif command == "systemctl":
     action = args[0]
@@ -214,10 +260,13 @@ class Deployment:
         self.git(self.remote, "commit", "-qm", message)
         return self.git(self.remote, "rev-parse", "HEAD")
 
-    def run(self, *args, failure="", sha=None, denied_sudo="", bad_baseline=""):
+    def run(self, *args, failure="", sha=None, denied_sudo="", sudo_rejection="denied",
+            sudo_detail="", bad_baseline=""):
         env = {
             **self.env, "DEPLOY_TEST_FAILURE": failure, "COMMIT_SHA": sha or self.target,
             "DEPLOY_TEST_DENIED_SUDO": denied_sudo,
+            "DEPLOY_TEST_SUDO_REJECTION": sudo_rejection,
+            "DEPLOY_TEST_SUDO_DETAIL": sudo_detail,
             "DEPLOY_TEST_BAD_BASELINE": bad_baseline,
         }
         return subprocess.run(
@@ -254,13 +303,13 @@ def deployment(tmp_path):
     return Deployment(tmp_path)
 
 
-@pytest.mark.parametrize("symlink", [False, True])
-def test_deploy_skip_and_manual_rollback(deployment, symlink):
+@pytest.mark.parametrize("symlink, detail", [(False, ""), (True, "verbose")])
+def test_deploy_skip_and_manual_rollback_with_mixed_sudo_policy(deployment, symlink, detail):
     d = deployment
     if symlink:
         d.physical.rename(d.checkout / "existing-venv")
         d.physical.symlink_to("existing-venv")
-    result = d.run()
+    result = d.run(sudo_detail=detail)
     assert result.returncode == 0, result.stdout + result.stderr
     release = d.physical.resolve().parent
     assert d.git(d.checkout, "rev-parse", "HEAD") == d.target
@@ -273,12 +322,12 @@ def test_deploy_skip_and_manual_rollback(deployment, symlink):
     events = d.events()
     assert events == ["venv", "install", "stop", "daemon-reload", "start"]
 
-    result = d.run()
+    result = d.run(sudo_detail=detail)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Already deployed and verified" in result.stdout
     assert d.events() == events
 
-    result = d.run("--rollback", release.name)
+    result = d.run("--rollback", release.name, sudo_detail=detail)
     assert result.returncode == 0, result.stdout + result.stderr
     d.assert_restored()
     assert d.physical.is_symlink() == symlink
@@ -308,28 +357,39 @@ def test_candidate_failure_keeps_service_running(deployment, failure):
     deployment.assert_restored()
 
 
-@pytest.mark.parametrize("denied", [
-    "validate", "systemctl start ai-gateway", "install -m 0644",
-    "cp -a --remove-destination", "rm --",
+@pytest.mark.parametrize(("denied", "rejection", "detail"), [
+    ("systemctl start ai-gateway", "denied", ""),
+    ("systemctl stop ai-gateway", "password", ""),
+    ("systemctl stop ai-gateway", "password", "verbose"),
+    ("systemctl is-active ai-gateway", "password", ""),
+    ("systemctl daemon-reload", "ambiguous", ""),
+    ("mkdir -p --", "denied", ""),
+    ("install -m 0644", "denied", ""),
+    ("cp -a -- ", "denied", ""),
+    ("cp -a --remove-destination", "password", ""),
+    ("rm --", "denied", ""),
 ])
-def test_sudo_denial_leaves_current_service_running(deployment, denied):
+def test_sudo_denial_leaves_current_service_running(deployment, denied, rejection, detail):
     original_dropin = denied != "rm --"
     if not original_dropin:
         deployment.dropin.unlink()
-    result = deployment.run(denied_sudo=denied)
+    result = deployment.run(denied_sudo=denied, sudo_rejection=rejection, sudo_detail=detail)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "Noninteractive sudo" in result.stderr
     assert deployment.events() == ["venv", "install"]
     deployment.assert_restored(dropin=original_dropin)
 
 
-def test_manual_rollback_checks_permissions_before_stopping_service(deployment):
+@pytest.mark.parametrize("rejection", ["denied", "password"])
+def test_manual_rollback_checks_permissions_before_stopping_service(deployment, rejection):
     d = deployment
     result = d.run()
     assert result.returncode == 0, result.stdout + result.stderr
     release = d.physical.resolve().parent
     events = d.events()
-    result = d.run("--rollback", release.name, denied_sudo="systemctl stop ai-gateway")
+    result = d.run(
+        "--rollback", release.name, denied_sudo="systemctl stop ai-gateway", sudo_rejection=rejection,
+    )
     assert result.returncode == 1, result.stdout + result.stderr
     assert "Noninteractive sudo" in result.stderr
     assert d.events() == events
