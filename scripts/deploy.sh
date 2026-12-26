@@ -91,6 +91,10 @@ try:
     elif sys.argv[1] == "previous":
         with open(sys.argv[2]) as snapshot:
             expected = version(json.load(snapshot))
+    elif sys.argv[1] == "baseline":
+        if actual[0] == "unavailable" or actual[1] != sys.argv[2]:
+            raise ValueError("no usable version metadata for the previous checkout")
+        expected = actual
     elif sys.argv[1] == "shape":
         expected = actual
     else:
@@ -204,6 +208,7 @@ restore_checkout() {
 
 rollback() {
   local version_check=(shape)
+  local restored_commit
   log "Restoring previous release from $previous"
   clean_tree || return 1
   service stop || return 1
@@ -224,7 +229,9 @@ rollback() {
   elif present "$DROPIN"; then
     sudo -n rm -- "$DROPIN" || return 1
   fi
-  if [[ -f $previous/version.json ]]; then
+  restored_commit=$(git rev-parse HEAD) || return 1
+  if [[ -f $previous/version.json ]] &&
+     check_version baseline "${restored_commit:0:7}" < "$previous/version.json"; then
     version_check=(previous "$previous/version.json")
   fi
   sudo -n systemctl daemon-reload &&
@@ -240,7 +247,7 @@ report_rollback() {
   case $result in
     0) log "Previous release restored and verified" ;;
     3)
-      log "WARNING: Previous checkout and environment restored and service is healthy. Rollback version unverified because the previous /version response was unavailable." >&2
+      log "WARNING: Previous checkout and environment restored and service is healthy. Rollback version unverified because no usable previous /version response was recorded." >&2
       return 3
       ;;
     *)
@@ -388,7 +395,7 @@ if present "$RUNTIME_ENV"; then cp -a -- "$RUNTIME_ENV" "$previous/runtime-env";
 if present "$LAST_DEPLOY"; then cp -a -- "$LAST_DEPLOY" "$previous/last-deploy"; fi
 if present "$DROPIN"; then sudo -n cp -a -- "$DROPIN" "$previous/dropin"; fi
 if ! request 3 "$VERSION_URL" > "$previous/version.json" ||
-   ! check_version shape < "$previous/version.json"; then
+   ! check_version baseline "${current:0:7}" < "$previous/version.json"; then
   rm -- "$previous/version.json"
 fi
 

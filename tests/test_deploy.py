@@ -26,7 +26,7 @@ state = Path(os.environ["DEPLOY_TEST_STATE"])
 events = state / "events"
 failure = os.environ.get("DEPLOY_TEST_FAILURE", "")
 denied = os.environ["DEPLOY_TEST_DENIED_SUDO"]
-missing_version = os.environ["DEPLOY_TEST_MISSING_VERSION"] == "1"
+bad_baseline = os.environ["DEPLOY_TEST_BAD_BASELINE"]
 active = state / "active"
 candidate = (app / ".venv").is_symlink() and "/.deploy/releases/" in os.readlink(app / ".venv")
 
@@ -69,11 +69,14 @@ elif command == "curl":
     if endpoint.endswith("/health/ready") and candidate and failure == "health":
         sys.exit(22)
     if endpoint.endswith("/version"):
-        if missing_version and not candidate and "stop" not in events.read_text().splitlines():
-            sys.exit(22)
         values = dict(line.split("=", 1) for line in (app / ".deploy-runtime.env").read_text().splitlines())
         commit = values["COMMIT_SHA"][:7]
-        if (candidate and failure == "version") or (not candidate and missing_version):
+        if bad_baseline and not candidate and "stop" not in events.read_text().splitlines():
+            if bad_baseline == "missing":
+                sys.exit(22)
+            assert bad_baseline == "unavailable"
+            values["APP_VERSION"] = commit = "unavailable"
+        elif (candidate and failure == "version") or (not candidate and bad_baseline):
             commit = "badcafe"
         print(json.dumps({"app_version": values["APP_VERSION"], "commit_sha": commit}))
     print("\n200", end="")
@@ -211,11 +214,11 @@ class Deployment:
         self.git(self.remote, "commit", "-qm", message)
         return self.git(self.remote, "rev-parse", "HEAD")
 
-    def run(self, *args, failure="", sha=None, denied_sudo="", missing_version=False):
+    def run(self, *args, failure="", sha=None, denied_sudo="", bad_baseline=""):
         env = {
             **self.env, "DEPLOY_TEST_FAILURE": failure, "COMMIT_SHA": sha or self.target,
             "DEPLOY_TEST_DENIED_SUDO": denied_sudo,
-            "DEPLOY_TEST_MISSING_VERSION": "1" if missing_version else "0",
+            "DEPLOY_TEST_BAD_BASELINE": bad_baseline,
         }
         return subprocess.run(
             ["bash", str(self.script), *args], env=env,
@@ -346,16 +349,17 @@ def test_failed_cutover_restores_previous_release(deployment, failure):
 
 
 @pytest.mark.parametrize("manual", [False, True])
-def test_rollback_without_previous_version_reports_unverified(deployment, manual):
+@pytest.mark.parametrize("bad_baseline", ["missing", "unavailable"])
+def test_rollback_without_previous_version_reports_unverified(deployment, manual, bad_baseline):
     d = deployment
     if manual:
-        result = d.run(missing_version=True)
+        result = d.run(bad_baseline=bad_baseline)
         assert result.returncode == 0, result.stdout + result.stderr
         release = d.physical.resolve().parent
         assert not (release / "previous/version.json").exists()
-        result = d.run("--rollback", release.name, missing_version=True)
+        result = d.run("--rollback", release.name, bad_baseline=bad_baseline)
     else:
-        result = d.run(failure="start", missing_version=True)
+        result = d.run(failure="start", bad_baseline=bad_baseline)
     assert result.returncode == 3, result.stdout + result.stderr
     assert "Rollback version unverified" in result.stderr
     assert "restored and verified" not in result.stdout

@@ -105,7 +105,8 @@ including one followed by a verified automatic rollback. Exit status **2**
 reports a failed rollback and leaves the pending journal in place. A pending
 journal also remains if the deployment process is killed during cutover.
 Exit status **3** means the previous checkout and venv were restored and the
-service passed health checks, but the earlier `/version` response was unavailable.
+service passed health checks, but the earlier `/version` response did not
+provide usable version metadata for that checkout.
 The completed restore clears the pending journal. Compare the running version
 with trusted metadata for the previous release before treating it as verified.
 
