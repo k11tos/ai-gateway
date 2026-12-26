@@ -1,0 +1,333 @@
+"""Exercise deploy.sh against local Git repositories with no system services."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+import pytest
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/deploy.sh"
+
+MOCK = r'''
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+args = sys.argv[1:]
+command = Path(sys.argv[0]).name
+app = Path(os.environ["APP_DIR"])
+state = Path(os.environ["DEPLOY_TEST_STATE"])
+events = state / "events"
+failure = os.environ.get("DEPLOY_TEST_FAILURE", "")
+active = state / "active"
+candidate = (app / ".venv").is_symlink() and "/.deploy/releases/" in os.readlink(app / ".venv")
+
+def record(event):
+    with events.open("a") as handle:
+        print(event, file=handle)
+
+if command == "sudo":
+    assert args.pop(0) == "-n"
+    os.execvp(args[0], args)
+elif command == "systemctl":
+    action = args[0]
+    if action != "daemon-reload":
+        assert args[1:] == ["ai-gateway"]
+    if action == "is-active":
+        sys.exit(0 if active.exists() else 1)
+    record(action)
+    if action == "stop":
+        active.unlink(missing_ok=True)
+    if action == "start":
+        assert (app / ".venv/bin/python").exists()
+        if (candidate and failure in {"start", "rollback"}) or (not candidate and failure == "rollback"):
+            sys.exit(1)
+        active.touch()
+elif command == "curl":
+    assert active.exists()
+    endpoint = args[-1]
+    if endpoint.endswith("/health/ready") and candidate and failure == "health":
+        sys.exit(22)
+    if endpoint.endswith("/version"):
+        values = dict(line.split("=", 1) for line in (app / ".deploy-runtime.env").read_text().splitlines())
+        commit = values["COMMIT_SHA"][:7]
+        if candidate and failure == "version":
+            commit = "badcafe"
+        print(json.dumps({"app_version": values["APP_VERSION"], "commit_sha": commit}))
+    print("\n200", end="")
+elif command == "uv":
+    assert args.pop(0) == "--no-config"
+    if args[0] == "venv":
+        record("venv")
+        venv = Path(args[-1])
+        (venv / "bin").mkdir(parents=True)
+        (venv / "bin" / "python").symlink_to(state / "bin" / "python3.11")
+        (venv / "bin" / "uvicorn").write_text(f"#!{venv}/bin/python\n")
+    else:
+        assert args.pop(0) == "pip"
+        action = args[0]
+        manifest = Path(args[args.index("--python") + 1]).parent.parent / "installed.txt"
+        if action == "install":
+            assert args[args.index("--only-binary") + 1] == ":all:"
+            assert not candidate or active.exists()
+            record("install")
+            if failure == "install":
+                sys.exit(1)
+            if "-c" in args:
+                record("replay")
+                manifest.write_text(Path(args[args.index("-c") + 1]).read_text())
+            else:
+                manifest.write_text("example==1\n")
+        elif action == "check":
+            assert manifest.exists()
+            if failure == "check":
+                sys.exit(1)
+        elif action == "freeze":
+            print(manifest.read_text(), end="")
+        else:
+            raise AssertionError(args)
+else:
+    raise AssertionError(command)
+'''
+
+APP = """
+import os
+from pathlib import Path
+from fastapi import FastAPI
+
+assert os.environ["OPENROUTER_API_KEY"] == "deployment-smoke"
+assert not Path(".env").exists()
+assert not Path("data/live.db").exists()
+app = FastAPI()
+
+def health_check():
+    raise AssertionError("candidate must stub the provider health check")
+
+@app.get("/health/live")
+def live():
+    return {"status": "ok"}
+
+@app.get("/health/ready")
+def ready():
+    health_check()
+    return {"status": "ok"}
+
+@app.get("/version")
+def version():
+    return {"app_version": os.environ["APP_VERSION"], "commit_sha": os.environ["COMMIT_SHA"][:7]}
+"""
+
+
+class Deployment:
+    def __init__(self, directory):
+        self.remote = directory / "remote"
+        self.checkout = directory / "checkout"
+        self.state = directory / "test-state"
+        self.state.mkdir()
+        binaries = self.state / "bin"
+        binaries.mkdir()
+        self.executable(binaries / "python3.11", f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n")
+        mock = binaries / "mock"
+        self.executable(mock, "#!/usr/bin/env python3.11\n" + MOCK)
+        for command in ("curl", "sudo", "systemctl", "uv"):
+            (binaries / command).symlink_to(mock)
+        # Redirect the one systemd path into the fixture. All deployment commands
+        # still go through the production Bash entry point and the sudo mock.
+        self.dropin_dir = self.state / "ai-gateway.service.d"
+        self.dropin_dir.mkdir()
+        self.dropin = self.dropin_dir / "10-deploy-runtime-env.conf"
+        self.dropin.write_text("legacy deploy dropin\n")
+        (self.dropin_dir / "20-custom.conf").write_text("keep custom dropin\n")
+        self.script = self.state / "deploy.sh"
+        self.script.write_text(SCRIPT.read_text().replace(
+            "SYSTEMD_DIR=/etc/systemd/system/ai-gateway.service.d",
+            f"SYSTEMD_DIR={shlex.quote(str(self.dropin_dir))}",
+        ))
+        self.env = {
+            **os.environ, "APP_DIR": str(self.checkout), "HOME": str(self.state),
+            "DEPLOY_TEST_STATE": str(self.state), "PATH": f"{binaries}:{os.environ['PATH']}",
+            "STARTUP_WAIT_SECONDS": "0", "HEALTHCHECK_TIMEOUT_SECONDS": "2",
+            "HEALTHCHECK_INTERVAL_SECONDS": "1", "OPENROUTER_API_KEY": "live-test-secret",
+            "GIT_AUTHOR_NAME": "Deployment Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Deployment Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        }
+        (self.state / "active").touch()
+        self.git(directory, "init", "-q", "-b", "main", str(self.remote))
+        (self.remote / "app.py").write_text(APP)
+        (self.remote / "requirements.txt").write_text("pytest\n")
+        (self.remote / ".gitignore").write_text(".env\n.venv\n.deploy/\nlocal.py\n")
+        self.old = self.commit("legacy source")
+        self.git(directory, "clone", "-q", str(self.remote), str(self.checkout))
+        (self.remote / "app.py").write_text(APP + "\n# New source\n")
+        self.target = self.commit("target source")
+        (self.checkout / ".env").write_text("OPENROUTER_API_KEY=live-test-secret\n")
+        (self.checkout / "data").mkdir()
+        (self.checkout / "data/live.db").write_text("live data\n")
+        self.physical = self.checkout / ".venv"
+        (self.physical / "bin").mkdir(parents=True)
+        (self.physical / "bin/python").symlink_to(binaries / "python3.11")
+        (self.physical / "original").touch()
+        self.runtime = self.checkout / ".deploy-runtime.env"
+        self.original_runtime = f"APP_VERSION=legacy\nCOMMIT_SHA={self.old}\n"
+        self.runtime.write_text(self.original_runtime)
+        self.last_deploy = self.checkout / ".last_deploy_commit"
+        self.last_deploy.write_text("original rollback metadata\n")
+
+    @staticmethod
+    def executable(path, content):
+        path.write_text(content)
+        path.chmod(0o755)
+
+    def git(self, directory, *args):
+        return subprocess.run(
+            ["git", *args], cwd=directory, env=self.env,
+            text=True, capture_output=True, check=True,
+        ).stdout.strip()
+
+    def commit(self, message):
+        self.git(self.remote, "add", ".")
+        self.git(self.remote, "commit", "-qm", message)
+        return self.git(self.remote, "rev-parse", "HEAD")
+
+    def run(self, *args, failure="", sha=None):
+        env = {**self.env, "DEPLOY_TEST_FAILURE": failure, "COMMIT_SHA": sha or self.target}
+        return subprocess.run(
+            ["bash", str(self.script), *args], env=env,
+            capture_output=True, text=True, timeout=20,
+        )
+
+    def events(self):
+        events = self.state / "events"
+        return events.read_text().splitlines() if events.exists() else []
+
+    def assert_runtime_data(self):
+        assert (self.checkout / ".env").read_text() == "OPENROUTER_API_KEY=live-test-secret\n"
+        assert (self.checkout / "data/live.db").read_text() == "live data\n"
+        assert (self.dropin_dir / "20-custom.conf").read_text() == "keep custom dropin\n"
+
+    def assert_restored(self):
+        assert self.git(self.checkout, "rev-parse", "HEAD") == self.old
+        assert self.git(self.checkout, "symbolic-ref", "--short", "HEAD") == "main"
+        assert (self.physical / "original").exists()
+        assert self.runtime.read_text() == self.original_runtime
+        assert self.last_deploy.read_text() == "original rollback metadata\n"
+        assert self.dropin.read_text() == "legacy deploy dropin\n"
+        assert (self.state / "active").exists()
+        assert not (self.checkout / ".deploy/pending").is_symlink()
+        self.assert_runtime_data()
+
+
+@pytest.fixture
+def deployment(tmp_path):
+    return Deployment(tmp_path)
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_deploy_skip_and_manual_rollback(deployment, symlink):
+    d = deployment
+    if symlink:
+        d.physical.rename(d.checkout / "existing-venv")
+        d.physical.symlink_to("existing-venv")
+    result = d.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    release = d.physical.resolve().parent
+    assert d.git(d.checkout, "rev-parse", "HEAD") == d.target
+    assert d.runtime.read_text() == f"APP_VERSION=main-{d.target[:12]}\nCOMMIT_SHA={d.target}\n"
+    assert d.last_deploy.read_text() == f"{d.old}\n"
+    assert (release / "resolved.txt").read_text() == "example==1\n"
+    assert (d.physical / "bin/uvicorn").read_text() == f"#!{release}/venv/bin/python\n"
+    assert (release / "previous/venv").is_symlink() == symlink
+    d.assert_runtime_data()
+    events = d.events()
+    assert events == ["venv", "install", "stop", "daemon-reload", "start"]
+
+    result = d.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Already deployed and verified" in result.stdout
+    assert d.events() == events
+
+    result = d.run("--rollback", release.name)
+    assert result.returncode == 0, result.stdout + result.stderr
+    d.assert_restored()
+    assert d.physical.is_symlink() == symlink
+    if symlink:
+        assert os.readlink(d.physical) == "existing-venv"
+
+
+def test_same_commit_package_drift_replays_recorded_resolution(deployment):
+    d = deployment
+    first = d.run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    original_venv = d.physical.resolve()
+    (d.physical / "installed.txt").write_text("example==0\n")
+    result = d.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert d.physical.resolve() != original_venv
+    assert (d.physical / "installed.txt").read_text() == "example==1\n"
+    assert d.events().count("replay") == 1
+    assert d.events().count("start") == 2
+
+
+@pytest.mark.parametrize("failure", ["install", "check"])
+def test_candidate_failure_keeps_service_running(deployment, failure):
+    result = deployment.run(failure=failure)
+    assert result.returncode != 0
+    assert deployment.events() == ["venv", "install"]
+    deployment.assert_restored()
+
+
+@pytest.mark.parametrize("failure", ["start", "health", "version"])
+def test_failed_cutover_restores_previous_release(deployment, failure):
+    result = deployment.run(failure=failure)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Previous release restored and verified" in result.stdout
+    assert deployment.events().count("stop") == 2
+    assert deployment.events().count("start") == 2
+    deployment.assert_restored()
+
+
+def test_failed_rollback_blocks_deploy_until_manual_recovery(deployment):
+    result = deployment.run(failure="rollback")
+    assert result.returncode == 2
+    assert "rollback failed" in result.stderr
+    pending = deployment.checkout / ".deploy/pending"
+    release = pending.resolve().name
+    assert pending.is_symlink()
+    result = deployment.run()
+    assert "needs recovery" in result.stderr
+    result = deployment.run("--rollback", release)
+    assert result.returncode == 0, result.stdout + result.stderr
+    deployment.assert_restored()
+
+
+def test_refuses_wrong_commit_dirty_tree_and_concurrent_deploy(deployment):
+    d = deployment
+    assert "Expected COMMIT_SHA" in d.run(sha=d.old).stderr
+    (d.checkout / "app.py").write_text("local tracked edit")
+    assert "Tracked working tree is dirty" in d.run().stderr
+    d.git(d.checkout, "restore", "app.py")
+    with (d.checkout / ".deploy/lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert "Another deployment" in d.run().stderr
+    assert d.events() == []
+    d.assert_restored()
+
+
+def test_refuses_to_overwrite_ignored_local_file(deployment):
+    d = deployment
+    (d.checkout / "local.py").write_text("local configuration")
+    (d.remote / "local.py").write_text("new tracked file")
+    d.git(d.remote, "add", "-f", "local.py")
+    d.target = d.commit("path collision")
+    result = d.run()
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "overwrite" in result.stderr
+    assert (d.checkout / "local.py").read_text() == "local configuration"
+    assert d.events() == []
+    d.assert_restored()

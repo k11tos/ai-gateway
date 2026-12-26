@@ -4,4 +4,4 @@ python-dotenv==1.2.4
 requests==2.34.2
 uvicorn==0.58.0
 pytest==9.2.0
-httpx2
+httpx2==2.16.0

@@ -6,3 +6,8 @@ logs/
 
 # Codex CLI local artifact
 .codex
+
+# Local deployment state
+/.deploy/
+/.deploy-runtime.env
+/.last_deploy_commit
