@@ -25,6 +25,8 @@ app = Path(os.environ["APP_DIR"])
 state = Path(os.environ["DEPLOY_TEST_STATE"])
 events = state / "events"
 failure = os.environ.get("DEPLOY_TEST_FAILURE", "")
+denied = os.environ["DEPLOY_TEST_DENIED_SUDO"]
+missing_version = os.environ["DEPLOY_TEST_MISSING_VERSION"] == "1"
 active = state / "active"
 candidate = (app / ".venv").is_symlink() and "/.deploy/releases/" in os.readlink(app / ".venv")
 
@@ -34,6 +36,18 @@ def record(event):
 
 if command == "sudo":
     assert args.pop(0) == "-n"
+    if args == ["-k", "-v"]:
+        if denied == "validate":
+            print("sudo: a password is required", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(0)
+    listing = args[:2] == ["-l", "--"]
+    if listing:
+        args = args[2:]
+    if denied and " ".join(args).startswith(denied):
+        sys.exit(1)
+    if listing:
+        sys.exit(0)
     os.execvp(args[0], args)
 elif command == "systemctl":
     action = args[0]
@@ -55,9 +69,11 @@ elif command == "curl":
     if endpoint.endswith("/health/ready") and candidate and failure == "health":
         sys.exit(22)
     if endpoint.endswith("/version"):
+        if missing_version and not candidate and "stop" not in events.read_text().splitlines():
+            sys.exit(22)
         values = dict(line.split("=", 1) for line in (app / ".deploy-runtime.env").read_text().splitlines())
         commit = values["COMMIT_SHA"][:7]
-        if candidate and failure == "version":
+        if (candidate and failure == "version") or (not candidate and missing_version):
             commit = "badcafe"
         print(json.dumps({"app_version": values["APP_VERSION"], "commit_sha": commit}))
     print("\n200", end="")
@@ -195,8 +211,12 @@ class Deployment:
         self.git(self.remote, "commit", "-qm", message)
         return self.git(self.remote, "rev-parse", "HEAD")
 
-    def run(self, *args, failure="", sha=None):
-        env = {**self.env, "DEPLOY_TEST_FAILURE": failure, "COMMIT_SHA": sha or self.target}
+    def run(self, *args, failure="", sha=None, denied_sudo="", missing_version=False):
+        env = {
+            **self.env, "DEPLOY_TEST_FAILURE": failure, "COMMIT_SHA": sha or self.target,
+            "DEPLOY_TEST_DENIED_SUDO": denied_sudo,
+            "DEPLOY_TEST_MISSING_VERSION": "1" if missing_version else "0",
+        }
         return subprocess.run(
             ["bash", str(self.script), *args], env=env,
             capture_output=True, text=True, timeout=20,
@@ -211,13 +231,16 @@ class Deployment:
         assert (self.checkout / "data/live.db").read_text() == "live data\n"
         assert (self.dropin_dir / "20-custom.conf").read_text() == "keep custom dropin\n"
 
-    def assert_restored(self):
+    def assert_restored(self, *, dropin=True):
         assert self.git(self.checkout, "rev-parse", "HEAD") == self.old
         assert self.git(self.checkout, "symbolic-ref", "--short", "HEAD") == "main"
         assert (self.physical / "original").exists()
         assert self.runtime.read_text() == self.original_runtime
         assert self.last_deploy.read_text() == "original rollback metadata\n"
-        assert self.dropin.read_text() == "legacy deploy dropin\n"
+        if dropin:
+            assert self.dropin.read_text() == "legacy deploy dropin\n"
+        else:
+            assert not self.dropin.exists()
         assert (self.state / "active").exists()
         assert not (self.checkout / ".deploy/pending").is_symlink()
         self.assert_runtime_data()
@@ -282,6 +305,36 @@ def test_candidate_failure_keeps_service_running(deployment, failure):
     deployment.assert_restored()
 
 
+@pytest.mark.parametrize("denied", [
+    "validate", "systemctl start ai-gateway", "install -m 0644",
+    "cp -a --remove-destination", "rm --",
+])
+def test_sudo_denial_leaves_current_service_running(deployment, denied):
+    original_dropin = denied != "rm --"
+    if not original_dropin:
+        deployment.dropin.unlink()
+    result = deployment.run(denied_sudo=denied)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Noninteractive sudo" in result.stderr
+    assert deployment.events() == ["venv", "install"]
+    deployment.assert_restored(dropin=original_dropin)
+
+
+def test_manual_rollback_checks_permissions_before_stopping_service(deployment):
+    d = deployment
+    result = d.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    release = d.physical.resolve().parent
+    events = d.events()
+    result = d.run("--rollback", release.name, denied_sudo="systemctl stop ai-gateway")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Noninteractive sudo" in result.stderr
+    assert d.events() == events
+    assert (d.state / "active").exists()
+    assert not (d.checkout / ".deploy/pending").is_symlink()
+    assert d.git(d.checkout, "rev-parse", "HEAD") == d.target
+
+
 @pytest.mark.parametrize("failure", ["start", "health", "version"])
 def test_failed_cutover_restores_previous_release(deployment, failure):
     result = deployment.run(failure=failure)
@@ -290,6 +343,25 @@ def test_failed_cutover_restores_previous_release(deployment, failure):
     assert deployment.events().count("stop") == 2
     assert deployment.events().count("start") == 2
     deployment.assert_restored()
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_rollback_without_previous_version_reports_unverified(deployment, manual):
+    d = deployment
+    if manual:
+        result = d.run(missing_version=True)
+        assert result.returncode == 0, result.stdout + result.stderr
+        release = d.physical.resolve().parent
+        assert not (release / "previous/version.json").exists()
+        result = d.run("--rollback", release.name, missing_version=True)
+    else:
+        result = d.run(failure="start", missing_version=True)
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "Rollback version unverified" in result.stderr
+    assert "restored and verified" not in result.stdout
+    assert d.events().count("stop") == 2
+    assert d.events().count("start") == 2
+    d.assert_restored()
 
 
 def test_failed_rollback_blocks_deploy_until_manual_recovery(deployment):

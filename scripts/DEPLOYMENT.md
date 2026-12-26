@@ -15,7 +15,10 @@ reviewing the new branch tip.
 - The Pi has Python 3.11 on `PATH`, uv on `PATH` or in `~/.local/bin/uv`, Bash,
   Git, curl, tar, GNU coreutils and flock. The deploy user has noninteractive
   sudo access for the existing `ai-gateway` systemd service and its managed
-  `10-deploy-runtime-env.conf` drop-in. The service must be able to traverse the
+  `10-deploy-runtime-env.conf` drop-in. Before stopping the service, the script
+  validates sudo without a cached credential and checks the exact systemd and
+  drop-in commands required for cutover and rollback. A denied check aborts
+  before the service is stopped. The service must be able to traverse the
   deploy user's private release directory. An existing service running as the
   deploy user or as root can use it.
 - Before a separately approved Pi exercise, check architecture, libc, available
@@ -97,10 +100,14 @@ and restart.
 If cutover or verification fails, the script attempts to restore the prior
 checkout, its exact `.venv` entry, the deployment metadata and the managed
 drop-in. It starts the restored release and verifies health plus the previous
-`/version` values when available. Exit status **1** reports a failed deployment.
-Exit status **2** reports a failed rollback and leaves the pending journal in
-place. A pending journal also remains if the deployment process is killed
-during cutover.
+`/version` values when available. Exit status **1** reports a failed deployment,
+including one followed by a verified automatic rollback. Exit status **2**
+reports a failed rollback and leaves the pending journal in place. A pending
+journal also remains if the deployment process is killed during cutover.
+Exit status **3** means the previous checkout and venv were restored and the
+service passed health checks, but the earlier `/version` response was unavailable.
+The completed restore clears the pending journal. Compare the running version
+with trusted metadata for the previous release before treating it as verified.
 
 Use the saved `deploy_script` from the approved manual procedure or extract the
 same reviewed script used by the workflow. For interrupted deployments, use

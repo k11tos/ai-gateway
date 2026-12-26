@@ -88,11 +88,13 @@ try:
         raise ValueError("missing version metadata")
     if sys.argv[1] == "expected":
         expected = tuple(sys.argv[2:])
-    elif sys.argv[1] == "previous" and sys.argv[2]:
+    elif sys.argv[1] == "previous":
         with open(sys.argv[2]) as snapshot:
             expected = version(json.load(snapshot))
-    else:
+    elif sys.argv[1] == "shape":
         expected = actual
+    else:
+        raise ValueError("unknown version check")
     if actual != expected:
         raise ValueError(f"expected version {expected!r}, found {actual!r}")
 except (KeyError, TypeError, ValueError) as exc:
@@ -151,6 +153,30 @@ write_dropin() {
     sudo -n install -m 0644 -- "$1" "$DROPIN"
 }
 
+require_sudo() {
+  sudo -n -l -- "$@" >/dev/null || die "Noninteractive sudo is required for: $*"
+}
+
+preflight_sudo() {
+  local action
+  # Listing a permitted command can succeed even when execution needs a
+  # password. Validate separately without relying on a cached credential.
+  sudo -n -k -v || die "Noninteractive sudo validation failed"
+  for action in stop start is-active; do
+    require_sudo systemctl "$action" "$SERVICE"
+  done
+  require_sudo systemctl daemon-reload
+  if present "$previous/dropin"; then
+    require_sudo cp -a --remove-destination -- "$previous/dropin" "$DROPIN"
+  elif [[ $1 == deploy ]] || present "$DROPIN"; then
+    require_sudo rm -- "$DROPIN"
+  fi
+  if [[ $1 == deploy ]] && ! cmp -s -- "$release/dropin" "$DROPIN"; then
+    require_sudo mkdir -p -- "$SYSTEMD_DIR"
+    require_sudo install -m 0644 -- "$release/dropin" "$DROPIN"
+  fi
+}
+
 restore_file() {
   local snapshot=$1 destination=$2
   if present "$snapshot"; then
@@ -177,7 +203,7 @@ restore_checkout() {
 }
 
 rollback() {
-  local version_snapshot=
+  local version_check=(shape)
   log "Restoring previous release from $previous"
   clean_tree || return 1
   service stop || return 1
@@ -199,14 +225,29 @@ rollback() {
     sudo -n rm -- "$DROPIN" || return 1
   fi
   if [[ -f $previous/version.json ]]; then
-    version_snapshot="$previous/version.json"
-  else
-    log "Previous /version was unavailable. Verifying restored HEAD, service health and the /version response."
+    version_check=(previous "$previous/version.json")
   fi
   sudo -n systemctl daemon-reload &&
     service start &&
-    wait_for_release previous "$version_snapshot" &&
-    rm -- "$PENDING"
+    wait_for_release "${version_check[@]}" &&
+    rm -- "$PENDING" || return 1
+  [[ ${version_check[0]} == previous ]] || return 3
+}
+
+report_rollback() {
+  local result=0
+  rollback || result=$?
+  case $result in
+    0) log "Previous release restored and verified" ;;
+    3)
+      log "WARNING: Previous checkout and environment restored and service is healthy. Rollback version unverified because the previous /version response was unavailable." >&2
+      return 3
+      ;;
+    *)
+      log "ERROR: rollback failed. Recovery required for ${release##*/}. Pending journal: $PENDING" >&2
+      return 2
+      ;;
+  esac
 }
 
 finish() {
@@ -215,12 +256,7 @@ finish() {
   trap '' HUP INT TERM
   if [[ -L $PENDING && $(readlink "$PENDING") == "$release" ]]; then
     log "Deployment interrupted or verification failed"
-    if rollback; then
-      log "Previous release restored and verified"
-    else
-      log "ERROR: rollback failed. Recovery required for ${release##*/}. Pending journal: $PENDING" >&2
-      exit 2
-    fi
+    report_rollback || exit "$?"
     exit 1
   fi
   exit "$status"
@@ -235,15 +271,14 @@ if (( $# )); then
   else
     [[ -f $release/verified && -L .venv && $(readlink .venv) == "$release/venv" &&
        $(git rev-parse HEAD) == "${2%%.*}" ]] || die "Release $2 is not the current verified deployment"
-    clean_tree || die "Tracked working tree is dirty"
+  fi
+  clean_tree || die "Tracked working tree is dirty"
+  preflight_sudo rollback
+  if ! present "$PENDING"; then
     ln -s -- "$release" "$PENDING"
   fi
-  if rollback; then
-    log "Previous release restored and verified"
-    exit 0
-  fi
-  log "ERROR: rollback failed. Recovery required for $2. Pending journal: $PENDING" >&2
-  exit 2
+  report_rollback
+  exit 0
 fi
 
 ! present "$PENDING" || die "A deployment needs recovery: $(readlink "$PENDING")"
@@ -360,6 +395,7 @@ fi
 clean_tree && [[ $(git rev-parse HEAD) == "$current" ]] ||
   die "Tracked working tree changed during candidate validation"
 check_new_paths "$current" "$target" || die "Unsafe target checkout"
+preflight_sudo deploy
 
 log "Switching source and environment to $target"
 trap finish EXIT
