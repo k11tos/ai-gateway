@@ -64,7 +64,8 @@ clean_tree() {
     [[ ! $files =~ (^|$'\n')[Sa-z]" " ]]
 }
 
-service() { sudo -n systemctl "$1" "$SERVICE"; }
+sudo_run() { LC_ALL=C sudo -n -k -u root -- "$@" </dev/null; }
+service() { sudo_run systemctl "$1" "$SERVICE"; }
 request() {
   local response
   response=$(curl --fail --silent --show-error --max-time "$1" --write-out $'\n%{http_code}' -- "$2") ||
@@ -152,20 +153,152 @@ check_new_paths() {
 }
 
 write_dropin() {
-  cmp -s -- "$1" "$DROPIN" && return 0
-  sudo -n mkdir -p -- "$SYSTEMD_DIR" &&
-    sudo -n install -m 0644 -- "$1" "$DROPIN"
+  sudo_run mkdir -p -- "$SYSTEMD_DIR" &&
+    sudo_run install -m 0644 -- "$1" "$DROPIN"
 }
 
 require_sudo() {
-  sudo -n -l -- "$@" >/dev/null || die "Noninteractive sudo is required for: $*"
+  # This script is streamed over SSH, so keep the read-only policy check inline.
+  python3.11 -I - "$@" <<'PYTHON' || die "Noninteractive sudo authorization could not be proved for: $*"
+import fnmatch
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+def listing(*options):
+    result = subprocess.run(
+        ["sudo", "-n", "-k", "-ll", *options],
+        stdin=subprocess.DEVNULL, capture_output=True,
+        env={**os.environ, "LC_ALL": "C"}, timeout=5,
+    )
+    if result.returncode or result.stderr:
+        raise ValueError
+    return result.stdout.decode("utf-8").strip("\n")
+
+
+def rule(block):
+    fields, separator, commands = block.partition("\n    Commands:\n")
+    if not separator or not commands or any(not line.startswith("\t") for line in commands.split("\n")):
+        raise ValueError
+    parsed = {}
+    for line in fields.split("\n"):
+        key, separator, value = line.removeprefix("    ").partition(": ")
+        if not line.startswith("    ") or not separator or key in parsed:
+            raise ValueError
+        parsed[key] = value
+    return parsed, [line[1:] for line in commands.split("\n")]
+
+
+def passwordless(fields):
+    options = fields.get("Options", "").split(", ")
+    return options.count("!authenticate") == 1 and "authenticate" not in options
+
+
+def matches(spec, executable, arguments):
+    # For Bookworm, recognize literal executable paths and simple argument globs.
+    # Unknown expressions can affect precedence and must never be assumed absent.
+    path, _, pattern = spec.removeprefix("!").partition(" ")
+    if path == "ALL" and not pattern:
+        return True
+    if not re.fullmatch(r"/[a-zA-Z0-9_./+@-]+", path) or path.endswith("/"):
+        return None
+    if os.path.basename(path) != os.path.basename(executable):
+        return False
+    if path != executable:
+        try:
+            if not os.path.samefile(path, executable):
+                return False
+        except OSError:
+            return None
+    if not pattern:
+        return True
+    if pattern == '""':
+        return not arguments
+    if pattern.startswith("^") or set(pattern) & set("[]\\"):
+        return None
+    if not pattern.isascii() or not arguments.isascii():
+        return None
+    return fnmatch.fnmatchcase(arguments, pattern)
+
+
+def legacy_passwordless(executable, arguments):
+    # The local sudoers file backend lists its applicable rules in policy order.
+    # Other backends can use different precedence, and scoped Defaults can
+    # change command resolution between listing and execution.
+    nss = Path("/etc/nsswitch.conf").read_text()
+    sources = re.findall(r"^\s*sudoers\s*:\s*([^#\n]*)", nss, re.M)
+    if sources and [source.split() for source in sources] != [["files"]]:
+        return False
+    policy = listing()
+    header = re.search(r"^User [^\n]+ may run the following commands on [^\n]+:\n", policy, re.M)
+    entries = "\nSudoers entry:\n"
+    if not header:
+        return False
+    defaults = policy[:header.start()]
+    if "Runas and Command-specific defaults" in defaults or "runchroot=" in defaults:
+        return False
+    blocks = policy[header.end():].split(entries)
+    if blocks[0] or len(blocks) < 2:
+        return False
+    for block in reversed(blocks[1:]):
+        fields, commands = rule(block.strip("\n"))
+        if fields.keys() - {"RunAsUsers", "RunAsGroups", "Options"}:
+            return False
+        for spec in reversed(commands):
+            match = matches(spec, executable, arguments)
+            if match is False:
+                continue
+            if match is None:
+                return False
+            users = fields.get("RunAsUsers", "").split(", ")
+            groups = fields.get("RunAsGroups", "ALL").split(", ")
+            if not set(users) <= {"root", "#0", "ALL"} or not set(groups) <= {"root", "#0", "ALL"}:
+                return False
+            return not spec.startswith("!") and passwordless(fields)
+    return False
+
+
+def authorized(command):
+    output = listing("-u", "root", "--", *command)
+    arguments = " ".join(command[1:])
+    header, _, body = output.partition("\n")
+    if header.startswith("Sudoers entry:"):
+        block, separator, matched = body.partition("\n    Matched: ")
+        if not separator:
+            return False
+        fields, _ = rule(block)
+        if fields.keys() & {"NotBefore", "NotAfter", "Chroot"}:
+            return False
+    else:
+        matched = output
+        fields = None
+
+    executable, _, listed_arguments = matched.partition(" ")
+    if ("\n" in matched or not executable.startswith("/")
+            or os.path.basename(executable) != command[0] or listed_arguments != arguments):
+        return False
+    if fields is not None:
+        return passwordless(fields)
+
+    # Debian Bookworm (sudo 1.9.13p3) prints only the permitted command, even
+    # with -ll. A successful listing alone says nothing about its PASSWD tag.
+    return legacy_passwordless(executable, arguments)
+
+
+try:
+    permitted = authorized(sys.argv[1:])
+except (OSError, ValueError, subprocess.SubprocessError):
+    permitted = False
+sys.exit(0 if permitted else 1)
+PYTHON
 }
 
 preflight_sudo() {
   local action
-  # Listing a permitted command can succeed even when execution needs a
-  # password. Validate separately without relying on a cached credential.
-  sudo -n -k -v || die "Noninteractive sudo validation failed"
+  remove_dropin=false
   for action in stop start is-active; do
     require_sudo systemctl "$action" "$SERVICE"
   done
@@ -174,10 +307,12 @@ preflight_sudo() {
     require_sudo cp -a --remove-destination -- "$previous/dropin" "$DROPIN"
   elif [[ $1 == deploy ]] || present "$DROPIN"; then
     require_sudo rm -- "$DROPIN"
+    remove_dropin=true
   fi
   if [[ $1 == deploy ]] && ! cmp -s -- "$release/dropin" "$DROPIN"; then
     require_sudo mkdir -p -- "$SYSTEMD_DIR"
     require_sudo install -m 0644 -- "$release/dropin" "$DROPIN"
+    update_dropin=true
   fi
 }
 
@@ -225,16 +360,16 @@ rollback() {
   restore_file "$previous/runtime-env" "$RUNTIME_ENV" || return 1
   restore_file "$previous/last-deploy" "$LAST_DEPLOY" || return 1
   if present "$previous/dropin"; then
-    sudo -n cp -a --remove-destination -- "$previous/dropin" "$DROPIN" || return 1
+    sudo_run cp -a --remove-destination -- "$previous/dropin" "$DROPIN" || return 1
   elif present "$DROPIN"; then
-    sudo -n rm -- "$DROPIN" || return 1
+    "$remove_dropin" && sudo_run rm -- "$DROPIN" || return 1
   fi
   restored_commit=$(git rev-parse HEAD) || return 1
   if [[ -f $previous/version.json ]] &&
      check_version baseline "${restored_commit:0:7}" < "$previous/version.json"; then
     version_check=(previous "$previous/version.json")
   fi
-  sudo -n systemctl daemon-reload &&
+  sudo_run systemctl daemon-reload &&
     service start &&
     wait_for_release "${version_check[@]}" &&
     rm -- "$PENDING" || return 1
@@ -393,7 +528,10 @@ printf '%s\n' "$current" > "$previous/head"
 git symbolic-ref --quiet --short HEAD > "$previous/branch" || [[ $? == 1 ]]
 if present "$RUNTIME_ENV"; then cp -a -- "$RUNTIME_ENV" "$previous/runtime-env"; fi
 if present "$LAST_DEPLOY"; then cp -a -- "$LAST_DEPLOY" "$previous/last-deploy"; fi
-if present "$DROPIN"; then sudo -n cp -a -- "$DROPIN" "$previous/dropin"; fi
+if present "$DROPIN"; then
+  require_sudo cp -a -- "$DROPIN" "$previous/dropin"
+  sudo_run cp -a -- "$DROPIN" "$previous/dropin"
+fi
 if ! request 3 "$VERSION_URL" > "$previous/version.json" ||
    ! check_version baseline "${current:0:7}" < "$previous/version.json"; then
   rm -- "$previous/version.json"
@@ -402,6 +540,7 @@ fi
 clean_tree && [[ $(git rev-parse HEAD) == "$current" ]] ||
   die "Tracked working tree changed during candidate validation"
 check_new_paths "$current" "$target" || die "Unsafe target checkout"
+update_dropin=false
 preflight_sudo deploy
 
 log "Switching source and environment to $target"
@@ -415,8 +554,8 @@ mv -T -- .venv "$previous/venv"
 ln -s -- "$release/venv" .venv
 restore_file "$release/runtime-env" "$RUNTIME_ENV"
 restore_file "$release/last-deploy" "$LAST_DEPLOY"
-write_dropin "$release/dropin"
-sudo -n systemctl daemon-reload
+if "$update_dropin"; then write_dropin "$release/dropin"; fi
+sudo_run systemctl daemon-reload
 service start
 wait_for_release expected "$version" "${target:0:7}" || die "Health or version verification failed for $target"
 if [[ ! -f $resolved ]]; then
