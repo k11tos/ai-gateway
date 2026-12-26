@@ -42,6 +42,9 @@ jobs:
             echo "No supported linter installed; skipping lint."
           fi
 
+      - name: Deployment script syntax
+        run: bash -n scripts/deploy.sh
+
       - name: Python syntax validation
         run: |
           set -euo pipefail

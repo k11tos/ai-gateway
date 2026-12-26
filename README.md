@@ -243,3 +243,7 @@ with an ai-gateway marker. Cleanup does not delete job metadata or the original
 command payload. Consequently, a notification can still identify a completed
 job after its result/error text has expired. The default notification lease is
 300 seconds.
+
+## Raspberry Pi 배포
+
+배포 전 확인, 수동 실행, 복구 및 백업 보존 절차는 [배포 런북](scripts/DEPLOYMENT.md)을 참고하세요.

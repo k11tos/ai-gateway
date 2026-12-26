@@ -1,120 +1,428 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
-APP_DIR="${APP_DIR:-$HOME/ai-gateway}"
-BRANCH="${BRANCH:-main}"
-SERVICE_NAME="${SERVICE_NAME:-ai-gateway}"
-HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:8000/health/ready}"
-STARTUP_WAIT_SECONDS="${STARTUP_WAIT_SECONDS:-5}"
-HEALTHCHECK_TIMEOUT_SECONDS="${HEALTHCHECK_TIMEOUT_SECONDS:-30}"
-HEALTHCHECK_INTERVAL_SECONDS="${HEALTHCHECK_INTERVAL_SECONDS:-1}"
-LAST_DEPLOY_FILE=".last_deploy_commit"
-RUNTIME_ENV_FILE_NAME=".deploy-runtime.env"
+APP_DIR=${APP_DIR:-$HOME/ai-gateway}
+BRANCH=${BRANCH:-main}
+HEALTH_URL=${HEALTH_URL:-http://127.0.0.1:8000/health/ready}
+STARTUP_WAIT_SECONDS=${STARTUP_WAIT_SECONDS:-5}
+HEALTHCHECK_TIMEOUT_SECONDS=${HEALTHCHECK_TIMEOUT_SECONDS:-30}
+HEALTHCHECK_INTERVAL_SECONDS=${HEALTHCHECK_INTERVAL_SECONDS:-1}
+export PATH="$HOME/.local/bin:$PATH"
+export UV_CONCURRENT_DOWNLOADS=2 UV_CONCURRENT_INSTALLS=1 UV_CONCURRENT_BUILDS=1
 
-APP_DIR="${APP_DIR/#\~/$HOME}"
+SERVICE=ai-gateway
+SYSTEMD_DIR=/etc/systemd/system/ai-gateway.service.d
+DROPIN="$SYSTEMD_DIR/10-deploy-runtime-env.conf"
+RUNTIME_ENV=.deploy-runtime.env
+LAST_DEPLOY=.last_deploy_commit
 
-log() {
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"
-}
+log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
+die() { log "ERROR: $*" >&2; exit 1; }
 
-require_cmd() {
-  command -v "$1" >/dev/null 2>&1 || {
-    echo "ERROR: required command not found: $1" >&2
-    exit 1
-  }
-}
-
-require_cmd git
-require_cmd curl
-require_cmd sudo
-require_cmd systemctl
-
-log "Starting deployment"
-log "APP_DIR=${APP_DIR} BRANCH=${BRANCH} SERVICE=${SERVICE_NAME}"
-
-if [[ ! -d "${APP_DIR}" ]]; then
-  echo "ERROR: APP_DIR does not exist: ${APP_DIR}" >&2
-  exit 1
-fi
-
-cd "${APP_DIR}"
-
-if [[ ! -d .git ]]; then
-  echo "ERROR: ${APP_DIR} is not a git repository" >&2
-  exit 1
-fi
-
-current_commit="$(git rev-parse HEAD)"
-echo "${current_commit}" > "${LAST_DEPLOY_FILE}"
-log "Recorded previous commit in ${LAST_DEPLOY_FILE}: ${current_commit}"
-
-log "Fetching latest origin/${BRANCH}"
-git fetch --prune origin "${BRANCH}"
-
-remote_commit="$(git rev-parse "origin/${BRANCH}")"
-if [[ "${current_commit}" == "${remote_commit}" ]]; then
-  log "HEAD already matches origin/${BRANCH} (${current_commit})."
-else
-  log "Updating ${current_commit} -> ${remote_commit}"
-fi
-
-log "Checking out exact origin/${BRANCH} commit"
-git checkout -B "${BRANCH}" "origin/${BRANCH}"
-
-deployed_commit="$(git rev-parse HEAD)"
-if [[ "${deployed_commit}" != "${remote_commit}" ]]; then
-  echo "ERROR: deployment checkout mismatch (HEAD=${deployed_commit}, origin/${BRANCH}=${remote_commit})" >&2
-  exit 1
-fi
-
-runtime_app_version="${APP_VERSION:-${BRANCH}-$(git rev-parse --short=12 HEAD)}"
-runtime_commit_sha="${COMMIT_SHA:-${deployed_commit}}"
-
-runtime_env_file="${APP_DIR}/${RUNTIME_ENV_FILE_NAME}"
-runtime_env_tmp="${runtime_env_file}.tmp"
-
-log "Writing runtime metadata to ${runtime_env_file}"
-{
-  printf 'APP_VERSION=%s\n' "${runtime_app_version}"
-  printf 'COMMIT_SHA=%s\n' "${runtime_commit_sha}"
-} > "${runtime_env_tmp}"
-mv "${runtime_env_tmp}" "${runtime_env_file}"
-
-systemd_dropin_dir="/etc/systemd/system/${SERVICE_NAME}.service.d"
-systemd_dropin_file="${systemd_dropin_dir}/10-deploy-runtime-env.conf"
-log "Ensuring systemd service ${SERVICE_NAME} reads ${runtime_env_file}"
-sudo mkdir -p "${systemd_dropin_dir}"
-sudo tee "${systemd_dropin_file}" >/dev/null <<EOD
-[Service]
-EnvironmentFile=${runtime_env_file}
-EOD
-
-new_commit="${deployed_commit}"
-log "Reloading systemd daemon"
-sudo systemctl daemon-reload
-
-log "Restarting systemd service: ${SERVICE_NAME}"
-sudo systemctl restart "${SERVICE_NAME}"
-
-log "Waiting ${STARTUP_WAIT_SECONDS}s for startup"
-sleep "${STARTUP_WAIT_SECONDS}"
-
-log "Running health check: ${HEALTH_URL} (timeout=${HEALTHCHECK_TIMEOUT_SECONDS}s interval=${HEALTHCHECK_INTERVAL_SECONDS}s)"
-healthcheck_deadline=$((SECONDS + HEALTHCHECK_TIMEOUT_SECONDS))
-while true; do
-  if curl --fail --silent --show-error --max-time 10 "${HEALTH_URL}" >/dev/null; then
-    break
-  fi
-
-  if (( SECONDS >= healthcheck_deadline )); then
-    echo "ERROR: health check failed at ${HEALTH_URL} within ${HEALTHCHECK_TIMEOUT_SECONDS}s" >&2
-    echo "Recent service logs:" >&2
-    sudo journalctl -u "${SERVICE_NAME}" -n 60 --no-pager >&2 || true
-    exit 1
-  fi
-
-  sleep "${HEALTHCHECK_INTERVAL_SECONDS}"
+[[ ${SERVICE_NAME:-$SERVICE} == "$SERVICE" ]] || die "Only $SERVICE may be deployed"
+case $# in
+  0) ;;
+  2) [[ $1 == --rollback && $2 =~ ^[0-9a-f]{40,64}\.[[:alnum:]]+$ ]] ||
+       die "Usage: deploy.sh [--rollback RELEASE]" ;;
+  *) die "Usage: deploy.sh [--rollback RELEASE]" ;;
+esac
+for command in git curl flock sudo systemctl python3.11 tar timeout; do
+  command -v "$command" >/dev/null || die "Required command missing: $command"
 done
+for duration in "$STARTUP_WAIT_SECONDS" "$HEALTHCHECK_TIMEOUT_SECONDS" "$HEALTHCHECK_INTERVAL_SECONDS"; do
+  [[ $duration =~ ^(0|[1-9][0-9]{0,3})$ ]] || die "Invalid health check timing: $duration"
+done
+(( HEALTHCHECK_TIMEOUT_SECONDS > 0 && HEALTHCHECK_INTERVAL_SECONDS > 0 )) ||
+  die "Health check timeout and interval must be positive"
 
-log "Health check passed"
-log "Deployment complete: ${current_commit} -> ${new_commit}"
+cd -- "${APP_DIR/#\~/$HOME}" || die "APP_DIR is inaccessible: $APP_DIR"
+APP_DIR=$(pwd -P)
+[[ $(git rev-parse --show-toplevel) == "$APP_DIR" ]] || die "APP_DIR must be the repository root"
+# systemd expands percent specifiers in EnvironmentFile paths.
+[[ $APP_DIR != *[$'\r\n\t%\\\"']* ]] || die "APP_DIR contains unsupported characters"
+STATE="$APP_DIR/.deploy"
+PENDING="$STATE/pending"
+for path in "$STATE" "$STATE/releases" "$STATE/resolved" "$STATE/lock"; do
+  [[ ! -L $path ]] || die "Deployment state cannot be a symlink: $path"
+done
+mkdir -p -- "$STATE/releases" "$STATE/resolved"
+exec 9>>"$STATE/lock"
+flock -n 9 || die "Another deployment or rollback holds $STATE/lock"
+
+BASE_URL=${HEALTH_URL%/}
+BASE_URL=${BASE_URL%/*}
+BASE_URL=${BASE_URL%/health}
+LIVE_URL="$BASE_URL/health/live"
+VERSION_URL="$BASE_URL/version"
+
+clean_tree() {
+  local status files
+  status=$(git status --porcelain=v1 --untracked-files=no --ignore-submodules=none) &&
+    [[ -z $status ]] &&
+    files=$(git ls-files -v) &&
+    [[ ! $files =~ (^|$'\n')[Sa-z]" " ]]
+}
+
+service() { sudo -n systemctl "$1" "$SERVICE"; }
+request() {
+  local response
+  response=$(curl --fail --silent --show-error --max-time "$1" --write-out $'\n%{http_code}' -- "$2") ||
+    return 1
+  [[ ${response##*$'\n'} == 200 ]] || return 1
+  printf '%s\n' "${response%$'\n'*}"
+}
+
+check_version() {
+  # /version exposes seven characters of commit_sha and the full app_version.
+  python3.11 -I -c '
+import json
+import sys
+
+def version(payload):
+    return tuple(payload[key] for key in ("app_version", "commit_sha"))
+
+try:
+    actual = version(json.load(sys.stdin))
+    if not all(isinstance(value, str) and value for value in actual):
+        raise ValueError("missing version metadata")
+    if sys.argv[1] == "expected":
+        expected = tuple(sys.argv[2:])
+    elif sys.argv[1] == "previous":
+        with open(sys.argv[2]) as snapshot:
+            expected = version(json.load(snapshot))
+    elif sys.argv[1] == "baseline":
+        if actual[0] == "unavailable" or actual[1] != sys.argv[2]:
+            raise ValueError("no usable version metadata for the previous checkout")
+        expected = actual
+    elif sys.argv[1] == "shape":
+        expected = actual
+    else:
+        raise ValueError("unknown version check")
+    if actual != expected:
+        raise ValueError(f"expected version {expected!r}, found {actual!r}")
+except (KeyError, TypeError, ValueError) as exc:
+    sys.exit(f"/version verification failed: {exc}")
+' "$@"
+}
+
+probe() {
+  local deadline=$1 url remaining
+  shift
+  service is-active >/dev/null || return 1
+  for url in "$LIVE_URL" "$HEALTH_URL" "$VERSION_URL"; do
+    remaining=$((deadline - SECONDS))
+    (( remaining > 0 )) || return 1
+    if [[ $url == "$VERSION_URL" ]]; then
+      request "$remaining" "$url" | check_version "$@" || return 1
+    else
+      request "$remaining" "$url" >/dev/null || return 1
+    fi
+  done
+}
+
+wait_for_release() {
+  sleep "$STARTUP_WAIT_SECONDS" || return 1
+  local deadline=$((SECONDS + HEALTHCHECK_TIMEOUT_SECONDS)) remaining
+  until probe "$deadline" "$@"; do
+    remaining=$((deadline - SECONDS))
+    (( remaining > 0 )) || return 1
+    sleep "$((remaining < HEALTHCHECK_INTERVAL_SECONDS ? remaining : HEALTHCHECK_INTERVAL_SECONDS))" || return 1
+  done
+}
+
+present() { [[ -e $1 || -L $1 ]]; }
+
+check_new_paths() {
+  # Even ignored files must survive. Check new paths before the service stops.
+  git diff --no-renames --name-only --diff-filter=A -z "$1" "$2" -- |
+    while IFS= read -r -d '' path; do
+      if present "$path"; then
+        log "Target checkout would overwrite local path: $path" >&2
+        return 1
+      fi
+      while [[ $path == */* ]]; do
+        path=${path%/*}
+        if [[ -L $path || ( -e $path && ! -d $path ) ]]; then
+          log "Target checkout would overwrite local path: $path" >&2
+          return 1
+        fi
+      done
+    done
+}
+
+write_dropin() {
+  cmp -s -- "$1" "$DROPIN" && return 0
+  sudo -n mkdir -p -- "$SYSTEMD_DIR" &&
+    sudo -n install -m 0644 -- "$1" "$DROPIN"
+}
+
+require_sudo() {
+  sudo -n -l -- "$@" >/dev/null || die "Noninteractive sudo is required for: $*"
+}
+
+preflight_sudo() {
+  local action
+  # Listing a permitted command can succeed even when execution needs a
+  # password. Validate separately without relying on a cached credential.
+  sudo -n -k -v || die "Noninteractive sudo validation failed"
+  for action in stop start is-active; do
+    require_sudo systemctl "$action" "$SERVICE"
+  done
+  require_sudo systemctl daemon-reload
+  if present "$previous/dropin"; then
+    require_sudo cp -a --remove-destination -- "$previous/dropin" "$DROPIN"
+  elif [[ $1 == deploy ]] || present "$DROPIN"; then
+    require_sudo rm -- "$DROPIN"
+  fi
+  if [[ $1 == deploy ]] && ! cmp -s -- "$release/dropin" "$DROPIN"; then
+    require_sudo mkdir -p -- "$SYSTEMD_DIR"
+    require_sudo install -m 0644 -- "$release/dropin" "$DROPIN"
+  fi
+}
+
+restore_file() {
+  local snapshot=$1 destination=$2
+  if present "$snapshot"; then
+    rm -f -- "$release/restore-file" &&
+      cp -a -- "$snapshot" "$release/restore-file" &&
+      mv -Tf -- "$release/restore-file" "$destination"
+  else
+    rm -f -- "$destination"
+  fi
+}
+
+restore_checkout() {
+  local sha branch
+  sha=$(cat "$previous/head") || return 1
+  branch=$(cat "$previous/branch") || return 1
+  clean_tree || return 1
+  if [[ -n $branch ]]; then
+    [[ $(git rev-parse --verify "refs/heads/$branch") == "$sha" ]] || return 1
+    git checkout --no-overwrite-ignore "$branch" || return 1
+  else
+    git checkout --detach --no-overwrite-ignore "$sha" || return 1
+  fi
+  [[ $(git rev-parse HEAD) == "$sha" ]]
+}
+
+rollback() {
+  local version_check=(shape)
+  local restored_commit
+  log "Restoring previous release from $previous"
+  clean_tree || return 1
+  service stop || return 1
+  restore_checkout || return 1
+  if present "$previous/venv"; then
+    # A renamed physical venv is usable again once restored to its original path.
+    if present .venv; then
+      [[ -L .venv && $(readlink .venv) == "$release/venv" ]] || return 1
+      rm -- .venv || return 1
+    fi
+    mv -T -- "$previous/venv" .venv || return 1
+  fi
+  [[ -x .venv/bin/python ]] || return 1
+  restore_file "$previous/runtime-env" "$RUNTIME_ENV" || return 1
+  restore_file "$previous/last-deploy" "$LAST_DEPLOY" || return 1
+  if present "$previous/dropin"; then
+    sudo -n cp -a --remove-destination -- "$previous/dropin" "$DROPIN" || return 1
+  elif present "$DROPIN"; then
+    sudo -n rm -- "$DROPIN" || return 1
+  fi
+  restored_commit=$(git rev-parse HEAD) || return 1
+  if [[ -f $previous/version.json ]] &&
+     check_version baseline "${restored_commit:0:7}" < "$previous/version.json"; then
+    version_check=(previous "$previous/version.json")
+  fi
+  sudo -n systemctl daemon-reload &&
+    service start &&
+    wait_for_release "${version_check[@]}" &&
+    rm -- "$PENDING" || return 1
+  [[ ${version_check[0]} == previous ]] || return 3
+}
+
+report_rollback() {
+  local result=0
+  rollback || result=$?
+  case $result in
+    0) log "Previous release restored and verified" ;;
+    3)
+      log "WARNING: Previous checkout and environment restored and service is healthy. Rollback version unverified because no usable previous /version response was recorded." >&2
+      return 3
+      ;;
+    *)
+      log "ERROR: rollback failed. Recovery required for ${release##*/}. Pending journal: $PENDING" >&2
+      return 2
+      ;;
+  esac
+}
+
+finish() {
+  local status=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  if [[ -L $PENDING && $(readlink "$PENDING") == "$release" ]]; then
+    log "Deployment interrupted or verification failed"
+    report_rollback || exit "$?"
+    exit 1
+  fi
+  exit "$status"
+}
+
+if (( $# )); then
+  release="$STATE/releases/$2"
+  previous="$release/previous"
+  [[ -f $previous/head && -f $previous/branch ]] || die "No recovery snapshot for $2"
+  if present "$PENDING"; then
+    [[ -L $PENDING && $(readlink "$PENDING") == "$release" ]] || die "Different release has pending recovery"
+  else
+    [[ -f $release/verified && -L .venv && $(readlink .venv) == "$release/venv" &&
+       $(git rev-parse HEAD) == "${2%%.*}" ]] || die "Release $2 is not the current verified deployment"
+  fi
+  clean_tree || die "Tracked working tree is dirty"
+  preflight_sudo rollback
+  if ! present "$PENDING"; then
+    ln -s -- "$release" "$PENDING"
+  fi
+  report_rollback
+  exit 0
+fi
+
+! present "$PENDING" || die "A deployment needs recovery: $(readlink "$PENDING")"
+clean_tree || die "Tracked working tree is dirty or has hidden index entries"
+command -v uv >/dev/null || die "uv is required (install it at ~/.local/bin/uv or put it on PATH)"
+[[ -x .venv/bin/python ]] || die "A recoverable existing .venv is required"
+git check-ref-format "refs/heads/$BRANCH" || die "Invalid deployment branch: $BRANCH"
+
+current=$(git rev-parse HEAD)
+target_ref=refs/ai-gateway/deploy-target
+git fetch --no-tags --no-write-fetch-head --refmap= origin "+refs/heads/$BRANCH:$target_ref"
+target=$(git rev-parse --verify "$target_ref^{commit}")
+if [[ ${COMMIT_SHA+x} && $COMMIT_SHA != "$target" ]]; then
+  die "Expected COMMIT_SHA=$COMMIT_SHA but origin/$BRANCH resolved to $target"
+fi
+version="$BRANCH-${target:0:12}"
+resolved="$STATE/resolved/$target.txt"
+
+for revision in "$current" "$target"; do
+  reserved=$(git ls-tree --name-only "$revision" -- .env data .venv .deploy "$RUNTIME_ENV" "$LAST_DEPLOY")
+  [[ -z $reserved ]] || die "Revision $revision tracks reserved runtime paths: $reserved"
+done
+check_new_paths "$current" "$target" || die "Unsafe target checkout"
+
+runtime_env() { printf 'APP_VERSION=%s\nCOMMIT_SHA=%s\n' "$version" "$target"; }
+runtime_dropin() { printf '[Service]\nEnvironmentFile=%s/%s\n' "$APP_DIR" "$RUNTIME_ENV"; }
+freeze() { uv --no-config pip freeze --python "$1"; }
+check_dependencies() { uv --no-config pip check --python "$1"; }
+
+active=$(readlink .venv || true)
+active_release=${active%/venv}
+if [[ $current == "$target" && $active_release == "$STATE/releases/$target."* &&
+      $active == "$active_release/venv" && -f $active_release/verified && -f $resolved ]] &&
+   cmp -s -- "$resolved" "$active_release/resolved.txt" &&
+   cmp -s -- "$RUNTIME_ENV" <(runtime_env) && cmp -s -- "$DROPIN" <(runtime_dropin) &&
+   installed=$(freeze .venv/bin/python) && [[ $installed == "$(cat "$resolved")" ]] &&
+   check_dependencies .venv/bin/python && probe "$((SECONDS + HEALTHCHECK_TIMEOUT_SECONDS))" expected "$version" "${target:0:7}"; then
+  log "Already deployed and verified: $target"
+  exit 0
+fi
+
+release=$(mktemp -d "$STATE/releases/$target.XXXXXX")
+previous="$release/previous"
+stage="$release/source"
+log "Staging $target in $release"
+mkdir -p -- "$stage" "$release/smoke-home" "$previous"
+git archive "$target" | tar -xf - -C "$stage"
+uv --no-config venv --no-python-downloads --python "$(command -v python3.11)" "$release/venv"
+candidate="$release/venv/bin/python"
+constraints=()
+if [[ -f $resolved ]]; then
+  constraints=(-c "$resolved")
+fi
+uv --no-config pip install --only-binary :all: --python "$candidate" -r "$stage/requirements.txt" "${constraints[@]}"
+check_dependencies "$candidate"
+freeze "$candidate" > "$release/resolved.txt"
+if [[ -f $resolved ]]; then
+  cmp -- "$resolved" "$release/resolved.txt" || die "Candidate differs from recorded resolution for $target"
+fi
+
+(
+  cd -- "$stage"
+  timeout 60s env -i HOME="$release/smoke-home" PATH=/usr/bin:/bin \
+    PYTHON_DOTENV_DISABLED=1 OBSIDIAN_JOBS_DB_PATH="$release/smoke-home/jobs.db" \
+    OPENROUTER_BASE_URL=http://127.0.0.1:1 OPENROUTER_API_KEY=deployment-smoke \
+    APP_VERSION="$version" COMMIT_SHA="$target" "$candidate" - <<'PY'
+import os
+import re
+from importlib.metadata import version
+from pathlib import Path
+from unittest.mock import patch
+
+for line in Path("requirements.txt").read_text().splitlines():
+    requirement = line.partition("#")[0].strip()
+    if not requirement:
+        continue
+    match = re.fullmatch(r"([\w.-]+)(?:==([\w.+!-]+))?", requirement)
+    if match is None:
+        raise SystemExit(f"Unsupported direct requirement for deployment validation: {requirement}")
+    package, pin = match.groups()
+    installed = version(package)
+    if pin is not None and installed != pin:
+        raise SystemExit(f"Expected {package}=={pin}, found {installed}")
+
+with patch("socket.socket.connect", side_effect=AssertionError("Network disabled in deployment smoke test")):
+    from fastapi.testclient import TestClient
+    from app import app
+
+    with patch("app.health_check") as upstream, TestClient(app) as client:
+        for endpoint in ("/health/live", "/health/ready"):
+            assert client.get(endpoint).status_code == 200, endpoint
+        upstream.assert_called_once()
+        response = client.get("/version")
+        assert response.status_code == 200
+        assert response.json()["app_version"] == os.environ["APP_VERSION"]
+        assert response.json()["commit_sha"] == os.environ["COMMIT_SHA"][:7]
+PY
+)
+rm -rf -- "$stage" "$release/smoke-home"
+
+runtime_env > "$release/runtime-env"
+runtime_dropin > "$release/dropin"
+printf '%s\n' "$current" > "$release/last-deploy"
+printf '%s\n' "$current" > "$previous/head"
+git symbolic-ref --quiet --short HEAD > "$previous/branch" || [[ $? == 1 ]]
+if present "$RUNTIME_ENV"; then cp -a -- "$RUNTIME_ENV" "$previous/runtime-env"; fi
+if present "$LAST_DEPLOY"; then cp -a -- "$LAST_DEPLOY" "$previous/last-deploy"; fi
+if present "$DROPIN"; then sudo -n cp -a -- "$DROPIN" "$previous/dropin"; fi
+if ! request 3 "$VERSION_URL" > "$previous/version.json" ||
+   ! check_version baseline "${current:0:7}" < "$previous/version.json"; then
+  rm -- "$previous/version.json"
+fi
+
+clean_tree && [[ $(git rev-parse HEAD) == "$current" ]] ||
+  die "Tracked working tree changed during candidate validation"
+check_new_paths "$current" "$target" || die "Unsafe target checkout"
+preflight_sudo deploy
+
+log "Switching source and environment to $target"
+trap finish EXIT
+trap 'exit 1' HUP INT TERM
+ln -s -- "$release" "$PENDING"
+service stop
+git checkout --detach --no-overwrite-ignore "$target"
+[[ $(git rev-parse HEAD) == "$target" ]] || die "Checkout does not match $target"
+mv -T -- .venv "$previous/venv"
+ln -s -- "$release/venv" .venv
+restore_file "$release/runtime-env" "$RUNTIME_ENV"
+restore_file "$release/last-deploy" "$LAST_DEPLOY"
+write_dropin "$release/dropin"
+sudo -n systemctl daemon-reload
+service start
+wait_for_release expected "$version" "${target:0:7}" || die "Health or version verification failed for $target"
+if [[ ! -f $resolved ]]; then
+  cp -- "$release/resolved.txt" "$release/resolved.tmp"
+  mv -T -- "$release/resolved.tmp" "$resolved"
+fi
+touch "$release/verified"
+rm -- "$PENDING"
+log "Deployment verified: $current -> $target (release ${release##*/})"
