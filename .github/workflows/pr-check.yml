@@ -5,7 +5,8 @@ on:
     branches: [main]
 
 jobs:
-  pr-check:
+  python-check:
+    name: pr-check (${{ matrix.python }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -169,3 +170,20 @@ jobs:
           cat "$release/interpreter.txt"
           "$TEST_ROOT/tools/bin/uv" --no-config pip freeze --python "$TEST_ROOT/venv-python3.14/bin/python" | \
             diff - "$release/resolved.txt"
+
+  # Preserve the protected-branch check name. Fail closed even if a dependency
+  # fails, is cancelled, or is skipped.
+  pr-check:
+    needs: [python-check, bookworm-arm64]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require every runtime check to pass
+        shell: bash
+        env:
+          PYTHON_CHECK: ${{ needs.python-check.result }}
+          ARM64_CHECK: ${{ needs.bookworm-arm64.result }}
+        run: |
+          set -euo pipefail
+          [[ "$PYTHON_CHECK" == success && "$ARM64_CHECK" == success ]]
