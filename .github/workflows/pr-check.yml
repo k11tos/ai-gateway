@@ -51,7 +51,7 @@ jobs:
           fi
 
       - name: Deployment script syntax
-        run: bash -n scripts/deploy.sh
+        run: bash -n scripts/deploy.sh && sh -n scripts/ai-gateway-main-exe
 
       - name: Python syntax validation
         run: |

@@ -12,6 +12,7 @@ import pytest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/deploy.sh"
+MAIN_EXE_HELPER = SCRIPT.with_name("ai-gateway-main-exe")
 
 MOCK = r'''
 import fnmatch
@@ -29,6 +30,8 @@ events = state / "events"
 failure = os.environ.get("DEPLOY_TEST_FAILURE", "")
 denied = os.environ["DEPLOY_TEST_DENIED_SUDO"]
 bad_baseline = os.environ["DEPLOY_TEST_BAD_BASELINE"]
+root_service = os.environ["DEPLOY_TEST_ROOT_SERVICE"] == "1"
+main_exe_helper = str(state / "ai-gateway-main-exe")
 active = state / "active"
 candidate = (app / ".venv").is_symlink() and "/.deploy/releases/" in os.readlink(app / ".venv")
 
@@ -55,10 +58,11 @@ if command == "sudo":
             "/usr/bin/systemctl is-active ai-gateway", "/usr/bin/systemctl daemon-reload",
             "/usr/bin/cp -a -- *", "/usr/bin/cp -a --remove-destination -- *",
             "/usr/bin/mkdir -p -- *", "/usr/bin/install -m 0644 -- *", "/usr/bin/rm -- *",
+            f'{main_exe_helper} ""',
         ]),
     ]
     if rejected in {"password", "ambiguous"}:
-        spec = "/usr/bin/" + denied + "*"
+        spec = (denied if denied.startswith("/") else "/usr/bin/" + denied) + "*"
         if rejected == "ambiguous":
             spec = spec[:-2] + "[[:print:]]"
         rules.append(("authenticate", [spec]))
@@ -81,11 +85,12 @@ if command == "sudo":
     command_line = " ".join(args)
     if denied and command_line.startswith(denied) and rejected == "denied":
         sys.exit(1)
-    matched = "/usr/bin/" + command_line
+    matched = command_line if args[0].startswith("/") else "/usr/bin/" + command_line
     if listing:
         if detail:
             for option, specs in reversed(rules):
-                spec = next((spec for spec in specs if spec == "ALL" or fnmatch.fnmatchcase(matched, spec)), None)
+                spec = next((spec for spec in specs if spec == "ALL"
+                             or spec == f'{matched} ""' or fnmatch.fnmatchcase(matched, spec)), None)
                 if spec:
                     print(entry(option, [spec], " /etc/sudoers.d/deploy"))
                     print(f"    Matched: {matched}")
@@ -95,10 +100,22 @@ if command == "sudo":
         sys.exit(0)
     if denied and command_line.startswith(denied):
         raise AssertionError(f"Attempted to execute without non-cached authorization: {command_line}")
+    if args[0] == main_exe_helper:
+        assert args == [main_exe_helper] and root_service
+        record("main-exe")
     os.execvp(args[0], args)
+elif command == "id":
+    if args == ["-u", "--", "root"]:
+        print(0)
+    else:
+        assert args in (["-u"], ["-u", "--", "deploy"])
+        print(1001)
 elif command == "systemctl":
     action = args[0]
     if action == "show":
+        if args == ["show", "-p", "User", "--value", "ai-gateway"]:
+            print("" if root_service else "deploy")
+            sys.exit(0)
         assert args == ["show", "-p", "MainPID", "--value", "ai-gateway"]
         print(123 if active.exists() else 0)
         sys.exit(0)
@@ -239,10 +256,15 @@ exec {shlex.quote(sys.executable)} "$@"
 """)
         mock = binaries / "mock"
         self.executable(mock, "#!/usr/bin/env python3.11\n" + MOCK)
-        for command in ("curl", "sudo", "systemctl", "uv"):
+        for command in ("curl", "id", "sudo", "systemctl", "uv"):
             (binaries / command).symlink_to(mock)
-        # Redirect the one systemd path into the fixture. All deployment commands
-        # still go through the production Bash entry point and the sudo mock.
+        self.main_exe_helper = self.state / MAIN_EXE_HELPER.name
+        self.executable(self.main_exe_helper, MAIN_EXE_HELPER.read_text().replace(
+            "/usr/bin/systemctl", shlex.quote(str(binaries / "systemctl")),
+        ).replace('/proc/$pid/exe', f'{self.state}/proc/$pid/exe'))
+        # Use a separate proc view for the unprivileged deploy script to emulate
+        # Linux denying /proc/PID/exe dereferencing across UIDs.
+        (self.state / "unprivileged-proc").symlink_to(self.state / "proc")
         self.dropin_dir = self.state / "ai-gateway.service.d"
         self.dropin_dir.mkdir()
         self.dropin = self.dropin_dir / "10-deploy-runtime-env.conf"
@@ -252,7 +274,8 @@ exec {shlex.quote(sys.executable)} "$@"
         source = SCRIPT.read_text().replace(
             "SYSTEMD_DIR=/etc/systemd/system/ai-gateway.service.d",
             f"SYSTEMD_DIR={shlex.quote(str(self.dropin_dir))}",
-        ).replace('/proc/$pid/exe', f'{shlex.quote(str(self.state))}/proc/$pid/exe')
+        ).replace('/usr/local/sbin/ai-gateway-main-exe', shlex.quote(str(self.main_exe_helper))
+        ).replace('/proc/$pid/exe', f'{shlex.quote(str(self.state))}/unprivileged-proc/$pid/exe')
         for name, file in {
             "APP_PYTHON_SHA256": self.app_python,
             "APP_LIBPYTHON_SHA256": runtime / "lib/libpython3.14.so.1.0",
@@ -310,14 +333,18 @@ exec {shlex.quote(sys.executable)} "$@"
         return self.git(self.remote, "rev-parse", "HEAD")
 
     def run(self, *args, failure="", sha=None, denied_sudo="", sudo_rejection="denied",
-            sudo_detail="", bad_baseline="", **overrides):
+            sudo_detail="", bad_baseline="", root_service=False, **overrides):
         (self.state / "failure").write_text(failure)
+        proc_view = self.state / "unprivileged-proc"
+        proc_view.unlink()
+        proc_view.symlink_to(self.state / ("inaccessible" if root_service else "proc"))
         env = {
             **self.env, "DEPLOY_TEST_FAILURE": failure, "COMMIT_SHA": sha or self.target,
             "DEPLOY_TEST_DENIED_SUDO": denied_sudo,
             "DEPLOY_TEST_SUDO_REJECTION": sudo_rejection,
             "DEPLOY_TEST_SUDO_DETAIL": sudo_detail,
             "DEPLOY_TEST_BAD_BASELINE": bad_baseline,
+            "DEPLOY_TEST_ROOT_SERVICE": str(int(root_service)),
             **overrides,
         }
         return subprocess.run(
@@ -385,6 +412,47 @@ def test_deploy_skip_and_manual_rollback_with_mixed_sudo_policy(deployment, syml
     assert d.physical.is_symlink() == symlink
     if symlink:
         assert os.readlink(d.physical) == "existing-venv"
+
+
+@pytest.mark.parametrize("detail", ["", "verbose"])
+def test_deploy_and_noop_verify_root_owned_process(deployment, detail):
+    d = deployment
+    result = d.run(root_service=True, sudo_detail=detail)
+    assert result.returncode == 0, result.stdout + result.stderr
+    release = d.physical.resolve().parent
+    assert d.events() == ["venv", "install", "stop", "daemon-reload", "start", "main-exe"]
+
+    result = d.run(root_service=True, sudo_detail=detail)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Already deployed and verified" in result.stdout
+    assert d.events().count("stop") == 1
+    assert d.events().count("main-exe") == 2
+
+    d.main_exe_helper.unlink()
+    result = d.run("--rollback", release.name, root_service=True, sudo_detail=detail)
+    assert result.returncode == 0, result.stdout + result.stderr
+    d.assert_restored()
+
+
+@pytest.mark.parametrize("rejection", ["missing", "denied", "password"])
+def test_root_owned_process_preflight_fails_before_stopping_service(deployment, rejection):
+    d = deployment
+    if rejection == "missing":
+        d.main_exe_helper.unlink()
+    result = d.run(root_service=True, denied_sudo=str(d.main_exe_helper), sudo_rejection=rejection)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert ("Cross-UID process verification" if rejection == "missing" else "Noninteractive sudo") in result.stderr
+    assert d.events() == []
+    d.assert_restored()
+
+
+def test_wrong_root_owned_process_executable_rolls_back(deployment):
+    d = deployment
+    result = d.run(root_service=True, failure="running")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Previous release restored and verified" in result.stdout
+    assert d.events().count("main-exe") >= 1
+    d.assert_restored()
 
 
 def test_same_commit_package_drift_replays_recorded_resolution(deployment):

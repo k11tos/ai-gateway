@@ -23,7 +23,8 @@ The runner and the Pi each check the branch tip against the approved SHA.
   prompts and ignore a cached credential. Policy checks run before the service
   is stopped. The service must be able to traverse the deploy user's private
   release directory. An existing service running as the deploy user or as root
-  can use it.
+  can use it. If a non-root deploy user manages a service that runs under a
+  different UID, provision the process identity helper below before cutover.
 - Before a separately approved Pi exercise, check architecture, libc, available
   RAM, current service memory and free disk space while the service is running.
 
@@ -56,6 +57,31 @@ The runner and the Pi each check the branch tip against the approved SHA.
   This checks wheel availability and compatibility tags. Confirm imports and
   startup in native ARM64 Debian 12 staging. Measure resource use on the
   intended Pi during a separately approved staging exercise.
+
+### Provision the process identity helper for a different service UID
+
+Linux restricts access to the executable of a process owned by another UID.
+For this configuration, a host administrator installs the reviewed
+`scripts/ai-gateway-main-exe` from an administrator-controlled copy. Run this
+command as root during approved host provisioning.
+
+```sh
+install -o root -g root -m 0755 -- /path/to/reviewed/ai-gateway-main-exe /usr/local/sbin/ai-gateway-main-exe
+```
+
+Add the following exact command to the deploy account's sudoers policy using
+`visudo`. Replace `deploy_user` with that account's login. The empty argument
+list limits the rule to running the helper with no arguments.
+
+```sudoers
+deploy_user ALL=(root) NOPASSWD: /usr/local/sbin/ai-gateway-main-exe ""
+```
+
+The helper reports only the device and inode of the running `ai-gateway`
+MainPID executable. Deployment checks its exact passwordless sudo rule before
+cutover, and uses the reported identity to verify the approved interpreter.
+Deployments running as root or under the service UID inspect the process
+directly. Isolated staging and rollback can run independently of the helper.
 
 ### Provision the application interpreter separately
 
@@ -276,6 +302,7 @@ From each Python 3.11 and 3.14 environment with the requirements installed:
 
 ```sh
 bash -n scripts/deploy.sh
+sh -n scripts/ai-gateway-main-exe
 PYTHON_DOTENV_DISABLED=1 OPENROUTER_BASE_URL=http://127.0.0.1:1 \
   OPENROUTER_API_KEY=isolated-test python -m pytest -q
 ```

@@ -13,6 +13,7 @@ export UV_CONCURRENT_DOWNLOADS=2 UV_CONCURRENT_INSTALLS=1 UV_CONCURRENT_BUILDS=1
 export UV_PYTHON_DOWNLOADS=never
 
 SERVICE=ai-gateway
+MAIN_EXE_HELPER=/usr/local/sbin/ai-gateway-main-exe
 APP_PYTHON_VERSION=3.14.11
 APP_PYTHON_BUILD=20261215
 APP_PYTHON_SHA256=cc9a7e89fa9f3b807638b25f6bee0ca227136f26f5ee1c96a9af385c091fc4c9
@@ -37,7 +38,7 @@ case $# in
   *) die "Usage: deploy.sh [--stage-only | --rollback RELEASE]" ;;
 esac
 commands=(git flock tar timeout sha256sum realpath)
-if ! "$stage_only"; then commands+=(curl sudo systemctl python3.11); fi
+if ! "$stage_only"; then commands+=(curl sudo systemctl python3.11 id stat); fi
 for command in "${commands[@]}"; do
   command -v "$command" >/dev/null || die "Required command missing: $command"
 done
@@ -118,14 +119,23 @@ except (KeyError, TypeError, ValueError) as exc:
 ' "$@"
 }
 
+check_process_executable() {
+  local pid expected actual
+  if "$use_main_exe_helper"; then
+    expected=$(stat -Lc '%d:%i' -- "$APP_PYTHON") &&
+      actual=$(sudo_run "$MAIN_EXE_HELPER") && [[ $actual == "$expected" ]]
+  else
+    pid=$(systemctl show -p MainPID --value "$SERVICE") && [[ $pid =~ ^[1-9][0-9]*$ ]] &&
+      [[ /proc/$pid/exe -ef $APP_PYTHON ]]
+  fi
+}
+
 probe() {
   local deadline=$1 url remaining
   shift
   service is-active >/dev/null || return 1
   if [[ $1 == expected ]]; then
-    local pid
-    pid=$(systemctl show -p MainPID --value "$SERVICE") && [[ $pid =~ ^[1-9][0-9]*$ ]] &&
-      [[ /proc/$pid/exe -ef $APP_PYTHON ]] || return 1
+    check_process_executable || return 1
   fi
   for url in "$LIVE_URL" "$HEALTH_URL" "$VERSION_URL"; do
     remaining=$((deadline - SECONDS))
@@ -293,8 +303,10 @@ def authorized(command):
         fields = None
 
     executable, _, listed_arguments = matched.partition(" ")
+    requested = command[0]
+    verified_executable = executable if requested.startswith("/") else os.path.basename(executable)
     if ("\n" in matched or not executable.startswith("/")
-            or os.path.basename(executable) != command[0] or listed_arguments != arguments):
+            or verified_executable != requested or listed_arguments != arguments):
         return False
     if fields is not None:
         return passwordless(fields)
@@ -310,6 +322,20 @@ except (OSError, ValueError, subprocess.SubprocessError):
     permitted = False
 sys.exit(0 if permitted else 1)
 PYTHON
+}
+
+preflight_process_executable() {
+  local deploy_uid service_user service_uid
+  deploy_uid=$(id -u) || die "Cannot determine deploy UID"
+  [[ $deploy_uid != 0 ]] || return 0
+  service_user=$(systemctl show -p User --value "$SERVICE") || die "Cannot determine $SERVICE user"
+  service_uid=$(id -u -- "${service_user:-root}") || die "Cannot determine $SERVICE UID"
+  if [[ $service_uid != "$deploy_uid" ]]; then
+    [[ -f $MAIN_EXE_HELPER && -x $MAIN_EXE_HELPER ]] ||
+      die "Cross-UID process verification requires $MAIN_EXE_HELPER"
+    require_sudo "$MAIN_EXE_HELPER"
+    use_main_exe_helper=true
+  fi
 }
 
 preflight_sudo() {
@@ -515,6 +541,8 @@ runtime_record() {
 runtime_key=$(runtime_record | sha256sum | cut -d ' ' -f 1)
 resolved="$STATE/resolved/$target.$runtime_key.txt"
 
+use_main_exe_helper=false
+if ! "$stage_only"; then preflight_process_executable; fi
 active=$(readlink .venv || true)
 active_release=${active%/venv}
 if ! "$stage_only" && [[ $current == "$target" && $active_release == "$STATE/releases/$target."* &&
