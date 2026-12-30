@@ -2,10 +2,13 @@
 
 ## Install
 
-Runtime dependencies are intentionally minimized in `requirements.txt`.
+The service targets regular-GIL CPython 3.14.11. CI also covers CPython 3.11
+for host and rollback compatibility. Install the pins in an isolated venv.
 
 ```bash
-pip install -r requirements.txt
+python3.14 -m venv .venv
+.venv/bin/python -m pip install --only-binary=:all: -r requirements.txt
+.venv/bin/python -m pip check
 ```
 
 

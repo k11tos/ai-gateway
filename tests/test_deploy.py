@@ -1,5 +1,6 @@
 """Exercise deploy.sh against local Git repositories with no system services."""
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import pytest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/deploy.sh"
+MAIN_EXE_HELPER = SCRIPT.with_name("ai-gateway-main-exe")
 
 MOCK = r'''
 import fnmatch
@@ -28,6 +30,8 @@ events = state / "events"
 failure = os.environ.get("DEPLOY_TEST_FAILURE", "")
 denied = os.environ["DEPLOY_TEST_DENIED_SUDO"]
 bad_baseline = os.environ["DEPLOY_TEST_BAD_BASELINE"]
+root_service = os.environ["DEPLOY_TEST_ROOT_SERVICE"] == "1"
+main_exe_helper = str(state / "ai-gateway-main-exe")
 active = state / "active"
 candidate = (app / ".venv").is_symlink() and "/.deploy/releases/" in os.readlink(app / ".venv")
 
@@ -54,10 +58,11 @@ if command == "sudo":
             "/usr/bin/systemctl is-active ai-gateway", "/usr/bin/systemctl daemon-reload",
             "/usr/bin/cp -a -- *", "/usr/bin/cp -a --remove-destination -- *",
             "/usr/bin/mkdir -p -- *", "/usr/bin/install -m 0644 -- *", "/usr/bin/rm -- *",
+            f'{main_exe_helper} ""',
         ]),
     ]
     if rejected in {"password", "ambiguous"}:
-        spec = "/usr/bin/" + denied + "*"
+        spec = (denied if denied.startswith("/") else "/usr/bin/" + denied) + "*"
         if rejected == "ambiguous":
             spec = spec[:-2] + "[[:print:]]"
         rules.append(("authenticate", [spec]))
@@ -80,11 +85,12 @@ if command == "sudo":
     command_line = " ".join(args)
     if denied and command_line.startswith(denied) and rejected == "denied":
         sys.exit(1)
-    matched = "/usr/bin/" + command_line
+    matched = command_line if args[0].startswith("/") else "/usr/bin/" + command_line
     if listing:
         if detail:
             for option, specs in reversed(rules):
-                spec = next((spec for spec in specs if spec == "ALL" or fnmatch.fnmatchcase(matched, spec)), None)
+                spec = next((spec for spec in specs if spec == "ALL"
+                             or spec == f'{matched} ""' or fnmatch.fnmatchcase(matched, spec)), None)
                 if spec:
                     print(entry(option, [spec], " /etc/sudoers.d/deploy"))
                     print(f"    Matched: {matched}")
@@ -94,9 +100,25 @@ if command == "sudo":
         sys.exit(0)
     if denied and command_line.startswith(denied):
         raise AssertionError(f"Attempted to execute without non-cached authorization: {command_line}")
+    if args[0] == main_exe_helper:
+        assert args == [main_exe_helper] and root_service
+        record("main-exe")
     os.execvp(args[0], args)
+elif command == "id":
+    if args == ["-u", "--", "root"]:
+        print(0)
+    else:
+        assert args in (["-u"], ["-u", "--", "deploy"])
+        print(1001)
 elif command == "systemctl":
     action = args[0]
+    if action == "show":
+        if args == ["show", "-p", "User", "--value", "ai-gateway"]:
+            print("" if root_service else "deploy")
+            sys.exit(0)
+        assert args == ["show", "-p", "MainPID", "--value", "ai-gateway"]
+        print(123 if active.exists() else 0)
+        sys.exit(0)
     if action != "daemon-reload":
         assert args[1:] == ["ai-gateway"]
     if action == "is-active":
@@ -109,6 +131,10 @@ elif command == "systemctl":
         if (candidate and failure in {"start", "rollback"}) or (not candidate and failure == "rollback"):
             sys.exit(1)
         active.touch()
+        process_exe = state / "proc/123/exe"
+        process_exe.unlink(missing_ok=True)
+        interpreter = state / "bin/python3.11" if candidate and failure == "running" else app / ".venv/bin/python"
+        process_exe.symlink_to(interpreter.resolve())
 elif command == "curl":
     assert active.exists()
     endpoint = args[-1]
@@ -130,15 +156,19 @@ elif command == "uv":
     assert args.pop(0) == "--no-config"
     if args[0] == "venv":
         record("venv")
+        assert "--no-python-downloads" in args
+        interpreter = Path(args[args.index("--python") + 1])
+        assert interpreter == state / "runtime/bin/python3.14"
         venv = Path(args[-1])
         (venv / "bin").mkdir(parents=True)
-        (venv / "bin" / "python").symlink_to(state / "bin" / "python3.11")
+        (venv / "bin" / "python").symlink_to(interpreter)
         (venv / "bin" / "uvicorn").write_text(f"#!{venv}/bin/python\n")
     else:
         assert args.pop(0) == "pip"
         action = args[0]
         manifest = Path(args[args.index("--python") + 1]).parent.parent / "installed.txt"
         if action == "install":
+            assert "--no-python-downloads" in args
             assert args[args.index("--only-binary") + 1] == ":all:"
             assert not candidate or active.exists()
             record("install")
@@ -198,26 +228,67 @@ class Deployment:
         binaries = self.state / "bin"
         binaries.mkdir()
         self.executable(binaries / "python3.11", f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n")
+        self.host_python = binaries / "python3.11"
+        runtime = self.state / "runtime"
+        self.app_python = runtime / "bin/python3.14"
+        self.app_python.parent.mkdir(parents=True)
+        (runtime / "lib").mkdir()
+        (runtime / "lib/libpython3.14.so.1.0").write_text("fixture libpython\n")
+        (self.state / "proc/123").mkdir(parents=True)
+        self.executable(self.app_python, f"""#!/bin/sh
+failure=$(cat {shlex.quote(str(self.state / 'failure'))})
+if [ "$1" = -I ]; then
+    version='3.14.11'
+    gil='0 1'
+    case "$failure" in
+        wrong-runtime) version='3.11.17' ;;
+        free-threaded) gil='1 0' ;;
+    esac
+    printf '%s\\n' "cpython $version final" 'Linux aarch64 cpython-314-aarch64-linux-gnu' \\
+        "$gil" 'glibc 2.36' 'SQLite 3.55.0' {shlex.quote(str(runtime))}
+    exit 0
+fi
+if [ "$failure" = import ]; then
+    printf '%s\\n' 'fixture import failure' >&2
+    exit 1
+fi
+exec {shlex.quote(sys.executable)} "$@"
+""")
         mock = binaries / "mock"
         self.executable(mock, "#!/usr/bin/env python3.11\n" + MOCK)
-        for command in ("curl", "sudo", "systemctl", "uv"):
+        for command in ("curl", "id", "sudo", "systemctl", "uv"):
             (binaries / command).symlink_to(mock)
-        # Redirect the one systemd path into the fixture. All deployment commands
-        # still go through the production Bash entry point and the sudo mock.
+        self.main_exe_helper = self.state / MAIN_EXE_HELPER.name
+        self.executable(self.main_exe_helper, MAIN_EXE_HELPER.read_text().replace(
+            "/usr/bin/systemctl", shlex.quote(str(binaries / "systemctl")),
+        ).replace('/proc/$pid/exe', f'{self.state}/proc/$pid/exe'))
+        # Use a separate proc view for the unprivileged deploy script to emulate
+        # Linux denying /proc/PID/exe dereferencing across UIDs.
+        (self.state / "unprivileged-proc").symlink_to(self.state / "proc")
         self.dropin_dir = self.state / "ai-gateway.service.d"
         self.dropin_dir.mkdir()
         self.dropin = self.dropin_dir / "10-deploy-runtime-env.conf"
         self.dropin.write_text("legacy deploy dropin\n")
         (self.dropin_dir / "20-custom.conf").write_text("keep custom dropin\n")
         self.script = self.state / "deploy.sh"
-        self.script.write_text(SCRIPT.read_text().replace(
+        source = SCRIPT.read_text().replace(
             "SYSTEMD_DIR=/etc/systemd/system/ai-gateway.service.d",
             f"SYSTEMD_DIR={shlex.quote(str(self.dropin_dir))}",
-        ))
+        ).replace('/usr/local/sbin/ai-gateway-main-exe', shlex.quote(str(self.main_exe_helper))
+        ).replace('/proc/$pid/exe', f'{shlex.quote(str(self.state))}/unprivileged-proc/$pid/exe')
+        for name, file in {
+            "APP_PYTHON_SHA256": self.app_python,
+            "APP_LIBPYTHON_SHA256": runtime / "lib/libpython3.14.so.1.0",
+        }.items():
+            start = source.index(f"{name}=") + len(name) + 1
+            source = source[:start] + hashlib.sha256(file.read_bytes()).hexdigest() + source[start+64:]
+        self.script.write_text(source)
         self.env = {
             **os.environ, "APP_DIR": str(self.checkout), "HOME": str(self.state),
             "DEPLOY_TEST_STATE": str(self.state), "PATH": f"{binaries}:{os.environ['PATH']}",
             "STARTUP_WAIT_SECONDS": "0", "HEALTHCHECK_TIMEOUT_SECONDS": "2",
+            "APP_PYTHON": str(self.app_python),
+            "APP_DEPENDENCIES_SHA256": hashlib.sha256(b"example==1\n").hexdigest(),
             "HEALTHCHECK_INTERVAL_SECONDS": "1", "OPENROUTER_API_KEY": "live-test-secret",
             "GIT_AUTHOR_NAME": "Deployment Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
             "GIT_COMMITTER_NAME": "Deployment Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
@@ -230,6 +301,7 @@ class Deployment:
         self.old = self.commit("legacy source")
         self.git(directory, "clone", "-q", str(self.remote), str(self.checkout))
         (self.remote / "app.py").write_text(APP + "\n# New source\n")
+        (self.remote / ".python-version").write_text("3.14.11\n")
         self.target = self.commit("target source")
         (self.checkout / ".env").write_text("OPENROUTER_API_KEY=live-test-secret\n")
         (self.checkout / "data").mkdir()
@@ -261,13 +333,19 @@ class Deployment:
         return self.git(self.remote, "rev-parse", "HEAD")
 
     def run(self, *args, failure="", sha=None, denied_sudo="", sudo_rejection="denied",
-            sudo_detail="", bad_baseline=""):
+            sudo_detail="", bad_baseline="", root_service=False, **overrides):
+        (self.state / "failure").write_text(failure)
+        proc_view = self.state / "unprivileged-proc"
+        proc_view.unlink()
+        proc_view.symlink_to(self.state / ("inaccessible" if root_service else "proc"))
         env = {
             **self.env, "DEPLOY_TEST_FAILURE": failure, "COMMIT_SHA": sha or self.target,
             "DEPLOY_TEST_DENIED_SUDO": denied_sudo,
             "DEPLOY_TEST_SUDO_REJECTION": sudo_rejection,
             "DEPLOY_TEST_SUDO_DETAIL": sudo_detail,
             "DEPLOY_TEST_BAD_BASELINE": bad_baseline,
+            "DEPLOY_TEST_ROOT_SERVICE": str(int(root_service)),
+            **overrides,
         }
         return subprocess.run(
             ["bash", str(self.script), *args], env=env,
@@ -316,6 +394,7 @@ def test_deploy_skip_and_manual_rollback_with_mixed_sudo_policy(deployment, syml
     assert d.runtime.read_text() == f"APP_VERSION=main-{d.target[:12]}\nCOMMIT_SHA={d.target}\n"
     assert d.last_deploy.read_text() == f"{d.old}\n"
     assert (release / "resolved.txt").read_text() == "example==1\n"
+    assert "cpython 3.14.11 final" in (release / "interpreter.txt").read_text()
     assert (d.physical / "bin/uvicorn").read_text() == f"#!{release}/venv/bin/python\n"
     assert (release / "previous/venv").is_symlink() == symlink
     d.assert_runtime_data()
@@ -327,12 +406,53 @@ def test_deploy_skip_and_manual_rollback_with_mixed_sudo_policy(deployment, syml
     assert "Already deployed and verified" in result.stdout
     assert d.events() == events
 
-    result = d.run("--rollback", release.name, sudo_detail=detail)
+    result = d.run("--rollback", release.name, sudo_detail=detail, APP_PYTHON="/missing")
     assert result.returncode == 0, result.stdout + result.stderr
     d.assert_restored()
     assert d.physical.is_symlink() == symlink
     if symlink:
         assert os.readlink(d.physical) == "existing-venv"
+
+
+@pytest.mark.parametrize("detail", ["", "verbose"])
+def test_deploy_and_noop_verify_root_owned_process(deployment, detail):
+    d = deployment
+    result = d.run(root_service=True, sudo_detail=detail)
+    assert result.returncode == 0, result.stdout + result.stderr
+    release = d.physical.resolve().parent
+    assert d.events() == ["venv", "install", "stop", "daemon-reload", "start", "main-exe"]
+
+    result = d.run(root_service=True, sudo_detail=detail)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Already deployed and verified" in result.stdout
+    assert d.events().count("stop") == 1
+    assert d.events().count("main-exe") == 2
+
+    d.main_exe_helper.unlink()
+    result = d.run("--rollback", release.name, root_service=True, sudo_detail=detail)
+    assert result.returncode == 0, result.stdout + result.stderr
+    d.assert_restored()
+
+
+@pytest.mark.parametrize("rejection", ["missing", "denied", "password"])
+def test_root_owned_process_preflight_fails_before_stopping_service(deployment, rejection):
+    d = deployment
+    if rejection == "missing":
+        d.main_exe_helper.unlink()
+    result = d.run(root_service=True, denied_sudo=str(d.main_exe_helper), sudo_rejection=rejection)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert ("Cross-UID process verification" if rejection == "missing" else "Noninteractive sudo") in result.stderr
+    assert d.events() == []
+    d.assert_restored()
+
+
+def test_wrong_root_owned_process_executable_rolls_back(deployment):
+    d = deployment
+    result = d.run(root_service=True, failure="running")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Previous release restored and verified" in result.stdout
+    assert d.events().count("main-exe") >= 1
+    d.assert_restored()
 
 
 def test_same_commit_package_drift_replays_recorded_resolution(deployment):
@@ -349,12 +469,78 @@ def test_same_commit_package_drift_replays_recorded_resolution(deployment):
     assert d.events().count("start") == 2
 
 
-@pytest.mark.parametrize("failure", ["install", "check"])
+@pytest.mark.parametrize("failure", ["install", "check", "import"])
 def test_candidate_failure_keeps_service_running(deployment, failure):
     result = deployment.run(failure=failure)
     assert result.returncode != 0
     assert deployment.events() == ["venv", "install"]
     deployment.assert_restored()
+
+
+@pytest.mark.parametrize("failure", ["missing", "wrong-runtime", "free-threaded", "bad-provenance"])
+def test_rejects_invalid_candidate_interpreter(deployment, failure):
+    d = deployment
+    if failure == "missing":
+        d.app_python.unlink()
+    elif failure == "bad-provenance":
+        d.app_python.write_text(d.app_python.read_text() + "# different executable\n")
+    result = d.run(failure=failure)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "APP_PYTHON" in result.stderr
+    assert d.events() == []
+    d.assert_restored()
+
+
+def test_staging_validates_without_service_commands_and_reports_dependency_digest(deployment):
+    d = deployment
+    result = d.run("--stage-only", APP_DEPENDENCIES_SHA256="")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert d.env["APP_DEPENDENCIES_SHA256"] in result.stdout
+    assert d.events() == ["venv", "install"]
+    d.assert_restored()
+
+
+def test_unapproved_dependencies_keep_service_running(deployment):
+    d = deployment
+    result = d.run(APP_DEPENDENCIES_SHA256="0" * 64)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "dependency digest differs" in result.stderr
+    assert d.events() == ["venv", "install"]
+    d.assert_restored()
+
+
+@pytest.mark.parametrize("wrong_runtime", ["installed", "running"])
+def test_same_commit_wrong_runtime_does_not_skip(deployment, wrong_runtime):
+    d = deployment
+    first = d.run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    original_venv = d.physical.resolve()
+    old_manifest = d.checkout / ".deploy/resolved" / f"{d.target}.txt"
+    old_manifest.write_text("legacy==1\n")
+    executable = (d.physical / "bin/python" if wrong_runtime == "installed"
+                  else d.state / "proc/123/exe")
+    executable.unlink()
+    executable.symlink_to(d.host_python)
+    result = d.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Already deployed" not in result.stdout
+    assert d.physical.resolve() != original_venv
+    assert d.events().count("replay") == 1
+    assert old_manifest.read_text() == "legacy==1\n"
+
+
+def test_recovers_unverified_pending_cutover_without_candidate_python(deployment):
+    d = deployment
+    result = d.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    release = d.physical.resolve().parent
+    (release / "verified").unlink()
+    (d.checkout / ".deploy/pending").symlink_to(release)
+    d.app_python.unlink()
+    assert "needs recovery" in d.run().stderr
+    result = d.run("--rollback", release.name)
+    assert result.returncode == 0, result.stdout + result.stderr
+    d.assert_restored()
 
 
 @pytest.mark.parametrize(("denied", "rejection", "detail"), [
@@ -398,7 +584,7 @@ def test_manual_rollback_checks_permissions_before_stopping_service(deployment, 
     assert d.git(d.checkout, "rev-parse", "HEAD") == d.target
 
 
-@pytest.mark.parametrize("failure", ["start", "health", "version"])
+@pytest.mark.parametrize("failure", ["start", "health", "version", "running"])
 def test_failed_cutover_restores_previous_release(deployment, failure):
     result = deployment.run(failure=failure)
     assert result.returncode == 1, result.stdout + result.stderr

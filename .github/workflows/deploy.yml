@@ -3,6 +3,12 @@ name: Deploy to Raspberry Pi
 on:
   workflow_dispatch:
     inputs:
+      commit_sha:
+        description: Full SHA of the approved deployment commit (also select this ref for the workflow)
+        required: true
+      dependencies_sha256:
+        description: Approved APP_DEPENDENCIES_SHA256 from isolated staging
+        required: true
       app_dir:
         description: Path to ai-gateway repository on Raspberry Pi
         required: false
@@ -33,6 +39,20 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Verify approved commit and dependency digest
+        shell: bash
+        env:
+          BRANCH: ${{ inputs.branch }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          APP_DEPENDENCIES_SHA256: ${{ inputs.dependencies_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ && "$COMMIT_SHA" == "$(git rev-parse HEAD)" ]]
+          [[ "$APP_DEPENDENCIES_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          git check-ref-format "refs/heads/$BRANCH"
+          git fetch --no-tags --depth=1 origin "refs/heads/$BRANCH"
+          [[ "$COMMIT_SHA" == "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" ]]
 
       - name: Validate required settings
         shell: bash
@@ -84,18 +104,6 @@ jobs:
           set -euo pipefail
           ssh-keyscan -H "${PI_HOST}" >> ~/.ssh/known_hosts
 
-      - name: Resolve expected commit
-        id: target
-        shell: bash
-        env:
-          BRANCH: ${{ inputs.branch }}
-        run: |
-          set -euo pipefail
-          git check-ref-format "refs/heads/$BRANCH"
-          git fetch --no-tags --depth=1 origin "refs/heads/$BRANCH"
-          sha=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-
       - name: Run deploy script on Raspberry Pi
         shell: bash
         env:
@@ -103,12 +111,13 @@ jobs:
           HEALTH_URL: ${{ inputs.health_url }}
           BRANCH: ${{ inputs.branch }}
           STARTUP_WAIT_SECONDS: ${{ inputs.startup_wait_seconds }}
-          COMMIT_SHA: ${{ steps.target.outputs.sha }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          APP_DEPENDENCIES_SHA256: ${{ inputs.dependencies_sha256 }}
         run: |
           set -euo pipefail
           target_dir="${TARGET_DIR_INPUT:-$TARGET_DIR}"
-          printf -v remote 'APP_DIR=%q HEALTH_URL=%q BRANCH=%q STARTUP_WAIT_SECONDS=%q COMMIT_SHA=%q timeout 10m bash -s' \
-            "$target_dir" "$HEALTH_URL" "$BRANCH" "$STARTUP_WAIT_SECONDS" "$COMMIT_SHA"
+          printf -v remote 'APP_DIR=%q HEALTH_URL=%q BRANCH=%q STARTUP_WAIT_SECONDS=%q COMMIT_SHA=%q APP_DEPENDENCIES_SHA256=%q timeout 10m bash -s' \
+            "$target_dir" "$HEALTH_URL" "$BRANCH" "$STARTUP_WAIT_SECONDS" "$COMMIT_SHA" "$APP_DEPENDENCIES_SHA256"
           timeout 12m ssh \
             -o BatchMode=yes \
             -o ConnectTimeout=30 \

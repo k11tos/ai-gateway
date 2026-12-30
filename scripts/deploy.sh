@@ -10,8 +10,15 @@ HEALTHCHECK_TIMEOUT_SECONDS=${HEALTHCHECK_TIMEOUT_SECONDS:-30}
 HEALTHCHECK_INTERVAL_SECONDS=${HEALTHCHECK_INTERVAL_SECONDS:-1}
 export PATH="$HOME/.local/bin:$PATH"
 export UV_CONCURRENT_DOWNLOADS=2 UV_CONCURRENT_INSTALLS=1 UV_CONCURRENT_BUILDS=1
+export UV_PYTHON_DOWNLOADS=never
 
 SERVICE=ai-gateway
+MAIN_EXE_HELPER=/usr/local/sbin/ai-gateway-main-exe
+APP_PYTHON_VERSION=3.14.11
+APP_PYTHON_BUILD=20261215
+APP_PYTHON_SHA256=cc9a7e89fa9f3b807638b25f6bee0ca227136f26f5ee1c96a9af385c091fc4c9
+APP_LIBPYTHON_SHA256=b3238a8a55ff99dba17ed8d4fddcadb631dd1c1403de96a38b3812ef0855d525
+APP_PYTHON=${APP_PYTHON:-$HOME/.local/share/ai-gateway/cpython-$APP_PYTHON_VERSION+$APP_PYTHON_BUILD/bin/python3.14}
 SYSTEMD_DIR=/etc/systemd/system/ai-gateway.service.d
 DROPIN="$SYSTEMD_DIR/10-deploy-runtime-env.conf"
 RUNTIME_ENV=.deploy-runtime.env
@@ -21,13 +28,18 @@ log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
 
 [[ ${SERVICE_NAME:-$SERVICE} == "$SERVICE" ]] || die "Only $SERVICE may be deployed"
+stage_only=false
 case $# in
   0) ;;
+  1) [[ $1 == --stage-only ]] || die "Usage: deploy.sh [--stage-only | --rollback RELEASE]"
+     stage_only=true ;;
   2) [[ $1 == --rollback && $2 =~ ^[0-9a-f]{40,64}\.[[:alnum:]]+$ ]] ||
-       die "Usage: deploy.sh [--rollback RELEASE]" ;;
-  *) die "Usage: deploy.sh [--rollback RELEASE]" ;;
+       die "Usage: deploy.sh [--stage-only | --rollback RELEASE]" ;;
+  *) die "Usage: deploy.sh [--stage-only | --rollback RELEASE]" ;;
 esac
-for command in git curl flock sudo systemctl python3.11 tar timeout; do
+commands=(git flock tar timeout sha256sum realpath)
+if ! "$stage_only"; then commands+=(curl sudo systemctl python3.11 id stat); fi
+for command in "${commands[@]}"; do
   command -v "$command" >/dev/null || die "Required command missing: $command"
 done
 for duration in "$STARTUP_WAIT_SECONDS" "$HEALTHCHECK_TIMEOUT_SECONDS" "$HEALTHCHECK_INTERVAL_SECONDS"; do
@@ -107,10 +119,24 @@ except (KeyError, TypeError, ValueError) as exc:
 ' "$@"
 }
 
+check_process_executable() {
+  local pid expected actual
+  if "$use_main_exe_helper"; then
+    expected=$(stat -Lc '%d:%i' -- "$APP_PYTHON") &&
+      actual=$(sudo_run "$MAIN_EXE_HELPER") && [[ $actual == "$expected" ]]
+  else
+    pid=$(systemctl show -p MainPID --value "$SERVICE") && [[ $pid =~ ^[1-9][0-9]*$ ]] &&
+      [[ /proc/$pid/exe -ef $APP_PYTHON ]]
+  fi
+}
+
 probe() {
   local deadline=$1 url remaining
   shift
   service is-active >/dev/null || return 1
+  if [[ $1 == expected ]]; then
+    check_process_executable || return 1
+  fi
   for url in "$LIVE_URL" "$HEALTH_URL" "$VERSION_URL"; do
     remaining=$((deadline - SECONDS))
     (( remaining > 0 )) || return 1
@@ -277,8 +303,10 @@ def authorized(command):
         fields = None
 
     executable, _, listed_arguments = matched.partition(" ")
+    requested = command[0]
+    verified_executable = executable if requested.startswith("/") else os.path.basename(executable)
     if ("\n" in matched or not executable.startswith("/")
-            or os.path.basename(executable) != command[0] or listed_arguments != arguments):
+            or verified_executable != requested or listed_arguments != arguments):
         return False
     if fields is not None:
         return passwordless(fields)
@@ -294,6 +322,20 @@ except (OSError, ValueError, subprocess.SubprocessError):
     permitted = False
 sys.exit(0 if permitted else 1)
 PYTHON
+}
+
+preflight_process_executable() {
+  local deploy_uid service_user service_uid
+  deploy_uid=$(id -u) || die "Cannot determine deploy UID"
+  [[ $deploy_uid != 0 ]] || return 0
+  service_user=$(systemctl show -p User --value "$SERVICE") || die "Cannot determine $SERVICE user"
+  service_uid=$(id -u -- "${service_user:-root}") || die "Cannot determine $SERVICE UID"
+  if [[ $service_uid != "$deploy_uid" ]]; then
+    [[ -f $MAIN_EXE_HELPER && -x $MAIN_EXE_HELPER ]] ||
+      die "Cross-UID process verification requires $MAIN_EXE_HELPER"
+    require_sudo "$MAIN_EXE_HELPER"
+    use_main_exe_helper=true
+  fi
 }
 
 preflight_sudo() {
@@ -404,7 +446,7 @@ finish() {
   exit "$status"
 }
 
-if (( $# )); then
+if [[ ${1:-} == --rollback ]]; then
   release="$STATE/releases/$2"
   previous="$release/previous"
   [[ -f $previous/head && -f $previous/branch ]] || die "No recovery snapshot for $2"
@@ -426,18 +468,22 @@ fi
 ! present "$PENDING" || die "A deployment needs recovery: $(readlink "$PENDING")"
 clean_tree || die "Tracked working tree is dirty or has hidden index entries"
 command -v uv >/dev/null || die "uv is required (install it at ~/.local/bin/uv or put it on PATH)"
-[[ -x .venv/bin/python ]] || die "A recoverable existing .venv is required"
+if ! "$stage_only"; then
+  [[ -x .venv/bin/python ]] || die "A recoverable existing .venv is required"
+  [[ ${APP_DEPENDENCIES_SHA256:-} =~ ^[0-9a-f]{64}$ ]] || die "Set APP_DEPENDENCIES_SHA256 to the approved resolution digest from staging"
+fi
 git check-ref-format "refs/heads/$BRANCH" || die "Invalid deployment branch: $BRANCH"
 
 current=$(git rev-parse HEAD)
 target_ref=refs/ai-gateway/deploy-target
 git fetch --no-tags --no-write-fetch-head --refmap= origin "+refs/heads/$BRANCH:$target_ref"
 target=$(git rev-parse --verify "$target_ref^{commit}")
-if [[ ${COMMIT_SHA+x} && $COMMIT_SHA != "$target" ]]; then
-  die "Expected COMMIT_SHA=$COMMIT_SHA but origin/$BRANCH resolved to $target"
+if [[ ${COMMIT_SHA:-} != "$target" ]]; then
+  die "Expected COMMIT_SHA=${COMMIT_SHA:-<unset>} but origin/$BRANCH resolved to $target"
 fi
 version="$BRANCH-${target:0:12}"
-resolved="$STATE/resolved/$target.txt"
+[[ $(git show "$target:.python-version") == "$APP_PYTHON_VERSION" ]] ||
+  die "Target $target does not require CPython $APP_PYTHON_VERSION"
 
 for revision in "$current" "$target"; do
   reserved=$(git ls-tree --name-only "$revision" -- .env data .venv .deploy "$RUNTIME_ENV" "$LAST_DEPLOY")
@@ -449,11 +495,61 @@ runtime_env() { printf 'APP_VERSION=%s\nCOMMIT_SHA=%s\n' "$version" "$target"; }
 runtime_dropin() { printf '[Service]\nEnvironmentFile=%s/%s\n' "$APP_DIR" "$RUNTIME_ENV"; }
 freeze() { uv --no-config pip freeze --python "$1"; }
 check_dependencies() { uv --no-config pip check --python "$1"; }
+digest() { sha256sum < "$1" | cut -d ' ' -f 1; }
 
+runtime_identity() {
+  timeout 10s env -i PATH=/usr/bin:/bin "$1" -I - <<'PYTHON'
+import os
+import platform
+import sqlite3
+import sys
+import sysconfig
+
+print(sys.implementation.name, platform.python_version(), sys.version_info.releaselevel)
+print(platform.system(), platform.machine(), sysconfig.get_config_var("SOABI"))
+print(int(bool(sysconfig.get_config_var("Py_GIL_DISABLED"))), int(sys._is_gil_enabled()))
+print(os.confstr("CS_GNU_LIBC_VERSION"))
+print(f"SQLite {sqlite3.sqlite_version}")
+print(os.path.realpath(sys.base_prefix))
+PYTHON
+}
+
+[[ $APP_PYTHON == /* && -f $APP_PYTHON && -x $APP_PYTHON ]] ||
+  die "APP_PYTHON must name the provisioned CPython $APP_PYTHON_VERSION executable"
+APP_PYTHON=$(realpath -e -- "$APP_PYTHON")
+runtime_root=${APP_PYTHON%/bin/python3.14}
+[[ $runtime_root != "$APP_PYTHON" && $runtime_root != *[$'\n\r']* &&
+   $(digest "$APP_PYTHON") == "$APP_PYTHON_SHA256" &&
+   -f $runtime_root/lib/libpython3.14.so.1.0 &&
+   $(digest "$runtime_root/lib/libpython3.14.so.1.0") == "$APP_LIBPYTHON_SHA256" ]] ||
+  die "APP_PYTHON does not match the approved CPython $APP_PYTHON_VERSION build $APP_PYTHON_BUILD"
+runtime=$(runtime_identity "$APP_PYTHON") || die "Cannot inspect APP_PYTHON"
+mapfile -t runtime_fields <<< "$runtime"
+[[ ${#runtime_fields[@]} == 6 &&
+   ${runtime_fields[0]} == "cpython $APP_PYTHON_VERSION final" &&
+   ${runtime_fields[1]} == 'Linux aarch64 cpython-314-aarch64-linux-gnu' &&
+   ${runtime_fields[2]} == '0 1' &&
+   ${runtime_fields[3]} =~ ^glibc\ 2\.([0-9]{2,})$ && ${BASH_REMATCH[1]} -ge 36 &&
+   ${runtime_fields[5]} == "$runtime_root" ]] ||
+  die "APP_PYTHON must be regular-GIL CPython $APP_PYTHON_VERSION on Linux ARM64 with glibc 2.36 or newer"
+
+runtime_record() {
+  printf 'build=%s\nexecutable_sha256=%s\nlibpython_sha256=%s\n%s\n' \
+    "$APP_PYTHON_BUILD" "$APP_PYTHON_SHA256" "$APP_LIBPYTHON_SHA256" "$runtime"
+}
+# Keep pre-migration SHA-only manifests. Scope replay to the measured runtime and host ABI.
+runtime_key=$(runtime_record | sha256sum | cut -d ' ' -f 1)
+resolved="$STATE/resolved/$target.$runtime_key.txt"
+
+use_main_exe_helper=false
+if ! "$stage_only"; then preflight_process_executable; fi
 active=$(readlink .venv || true)
 active_release=${active%/venv}
-if [[ $current == "$target" && $active_release == "$STATE/releases/$target."* &&
+if ! "$stage_only" && [[ $current == "$target" && $active_release == "$STATE/releases/$target."* &&
       $active == "$active_release/venv" && -f $active_release/verified && -f $resolved ]] &&
+   [[ $(digest "$resolved") == "$APP_DEPENDENCIES_SHA256" && .venv/bin/python -ef $APP_PYTHON ]] &&
+   cmp -s -- "$active_release/interpreter.txt" <(runtime_record) &&
+   [[ $(runtime_identity .venv/bin/python) == "$runtime" ]] &&
    cmp -s -- "$resolved" "$active_release/resolved.txt" &&
    cmp -s -- "$RUNTIME_ENV" <(runtime_env) && cmp -s -- "$DROPIN" <(runtime_dropin) &&
    installed=$(freeze .venv/bin/python) && [[ $installed == "$(cat "$resolved")" ]] &&
@@ -468,17 +564,24 @@ stage="$release/source"
 log "Staging $target in $release"
 mkdir -p -- "$stage" "$release/smoke-home" "$previous"
 git archive "$target" | tar -xf - -C "$stage"
-uv --no-config venv --no-python-downloads --python "$(command -v python3.11)" "$release/venv"
+uv --no-config venv --no-python-downloads --python "$APP_PYTHON" "$release/venv"
 candidate="$release/venv/bin/python"
+[[ $candidate -ef $APP_PYTHON && $(runtime_identity "$candidate") == "$runtime" ]] ||
+  die "Candidate venv does not use the approved interpreter"
+runtime_record > "$release/interpreter.txt"
 constraints=()
 if [[ -f $resolved ]]; then
   constraints=(-c "$resolved")
 fi
-uv --no-config pip install --only-binary :all: --python "$candidate" -r "$stage/requirements.txt" "${constraints[@]}"
+uv --no-config pip install --no-python-downloads --only-binary :all: --python "$candidate" -r "$stage/requirements.txt" "${constraints[@]}"
 check_dependencies "$candidate"
 freeze "$candidate" > "$release/resolved.txt"
 if [[ -f $resolved ]]; then
   cmp -- "$resolved" "$release/resolved.txt" || die "Candidate differs from recorded resolution for $target"
+fi
+resolution_digest=$(digest "$release/resolved.txt")
+if ! "$stage_only" && [[ $resolution_digest != "$APP_DEPENDENCIES_SHA256" ]]; then
+  die "Candidate dependency digest differs from the approved resolution for $target"
 fi
 
 (
@@ -505,7 +608,9 @@ for line in Path("requirements.txt").read_text().splitlines():
     if pin is not None and installed != pin:
         raise SystemExit(f"Expected {package}=={pin}, found {installed}")
 
-with patch("socket.socket.connect", side_effect=AssertionError("Network disabled in deployment smoke test")):
+network_disabled = AssertionError("Network disabled in deployment smoke test")
+with patch("socket.socket.connect", side_effect=network_disabled), \
+     patch("socket.socket.connect_ex", side_effect=network_disabled):
     from fastapi.testclient import TestClient
     from app import app
 
@@ -520,6 +625,12 @@ with patch("socket.socket.connect", side_effect=AssertionError("Network disabled
 PY
 )
 rm -rf -- "$stage" "$release/smoke-home"
+
+if "$stage_only"; then
+  log "Staged $target in $release (no cutover)"
+  log "APP_DEPENDENCIES_SHA256=$resolution_digest"
+  exit 0
+fi
 
 runtime_env > "$release/runtime-env"
 runtime_dropin > "$release/dropin"

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Installed by the host administrator for deployments across service UIDs.
+[ "$#" -eq 0 ] || exit 1
+pid=$(/usr/bin/systemctl show -p MainPID --value ai-gateway) || exit 1
+case "$pid" in
+  ''|0*|*[!0-9]*) exit 1 ;;
+esac
+exec /usr/bin/stat -Lc '%d:%i' -- "/proc/$pid/exe"
