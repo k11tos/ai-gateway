@@ -8,6 +8,10 @@ jobs:
   pr-check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.14.11']
     defaults:
       run:
         shell: bash
@@ -19,7 +23,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.11'
+          python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: requirements.txt
 
@@ -27,7 +31,11 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install --only-binary=:all: -r requirements.txt
+          python -m pip check
+          python -VV
+          python -c 'import platform, sqlite3, sysconfig; print(platform.machine(), platform.libc_ver(), sysconfig.get_config_var("SOABI"), "SQLite", sqlite3.sqlite_version); assert not sysconfig.get_config_var("Py_GIL_DISABLED")'
+          python -m pip freeze
 
       - name: Lint (if linter is installed)
         run: |
@@ -58,7 +66,17 @@ jobs:
       - name: FastAPI lightweight startup check
         run: |
           set -euo pipefail
-          python -c "from fastapi.testclient import TestClient; from app import app; resp = TestClient(app).get('/health/live'); assert resp.status_code == 200, f'Unexpected status: {resp.status_code}'; print('/health/live returned 200')"
+          PYTHON_DOTENV_DISABLED=1 python - <<'PY'
+          from unittest.mock import patch
+          from fastapi.testclient import TestClient
+          from app import app
+
+          with patch('socket.socket.connect', side_effect=AssertionError('Network disabled')), \
+               patch('app.health_check') as upstream, TestClient(app) as client:
+              assert client.get('/health/live').status_code == 200
+              assert client.get('/health/ready').status_code == 200
+              upstream.assert_called_once()
+          PY
 
       - name: Run pytest (if tests exist)
         run: |
@@ -75,4 +93,78 @@ jobs:
             exit 1
           fi
 
-          python -m pytest -q
+          PYTHON_DOTENV_DISABLED=1 OPENROUTER_BASE_URL=http://127.0.0.1:1 \
+            OPENROUTER_API_KEY=ci-test python -m pytest -q
+
+  bookworm-arm64:
+    runs-on: ubuntu-24.04-arm
+    container: debian:12-slim
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHON_DOTENV_DISABLED: '1'
+      OPENROUTER_BASE_URL: http://127.0.0.1:1
+      OPENROUTER_API_KEY: ci-test
+    steps:
+      - name: Install test container tools
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git python3.11-venv
+          [[ $(uname -m) == aarch64 && $(getconf GNU_LIBC_VERSION) == 'glibc 2.36' ]]
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Test ARM64 binary wheels and WAL compatibility
+        run: |
+          set -euo pipefail
+          test_root=$(mktemp -d)
+          echo "TEST_ROOT=$test_root" >> "$GITHUB_ENV"
+          archive=cpython-3.14.11+20261215-aarch64-unknown-linux-gnu-install_only.tar.gz
+          curl -fLsS --max-time 120 "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/$archive" -o "$test_root/$archive"
+          (cd "$test_root"; printf '%s  %s\n' 5426f31ae33f3ace9fed4fea4a381ba8d2592792778933de9e44ca20e2a1805c "$archive" | sha256sum -c; tar -xzf "$archive")
+          python3.11 -m venv "$test_root/tools"
+          "$test_root/tools/bin/python" -m pip install --only-binary=:all: uv==0.13.5
+          uv="$test_root/tools/bin/uv"
+          "$uv" --version
+          for interpreter in /usr/bin/python3.11 "$test_root/python/bin/python3.14"; do
+            venv="$test_root/venv-${interpreter##*/}"
+            "$uv" --no-config venv --no-python-downloads --python "$interpreter" "$venv"
+            "$uv" --no-config pip install --only-binary :all: --python "$venv/bin/python" -r requirements.txt
+            "$uv" --no-config pip check --python "$venv/bin/python"
+            "$uv" --no-config pip freeze --python "$venv/bin/python"
+            "$venv/bin/python" -VV
+            "$venv/bin/python" - <<'PY'
+          from importlib.metadata import distribution
+          import sqlite3
+          import sysconfig
+
+          print('SQLite', sqlite3.sqlite_version, sysconfig.get_config_var('SOABI'))
+          assert not sysconfig.get_config_var('Py_GIL_DISABLED')
+          for dependency in ('pydantic-core', 'charset-normalizer', 'httpx2', 'httpcore2', 'requests'):
+              wheel = distribution(dependency).read_text('WHEEL')
+              print(dependency, *(line for line in wheel.splitlines() if line.startswith('Tag:')))
+          PY
+            "$venv/bin/python" -m pytest -q
+          done
+          "$test_root/venv-python3.11/bin/python" tests/check_sqlite_runtime.py \
+            "$test_root/venv-python3.11/bin/python" "$test_root/venv-python3.14/bin/python"
+
+      - name: Stage the tested source in an isolated checkout
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          git clone --no-local "$GITHUB_WORKSPACE" "$TEST_ROOT/staged"
+          git -C "$TEST_ROOT/staged" remote set-url origin "$TEST_ROOT/staged"
+          git -C "$TEST_ROOT/staged" branch ci-source "$sha"
+          PATH="$TEST_ROOT/tools/bin:$PATH" APP_DIR="$TEST_ROOT/staged" BRANCH=ci-source \
+            COMMIT_SHA="$sha" APP_PYTHON="$TEST_ROOT/python/bin/python3.14" bash scripts/deploy.sh --stage-only
+          release=$(find "$TEST_ROOT/staged/.deploy/releases" -mindepth 1 -maxdepth 1 -type d)
+          cat "$release/interpreter.txt"
+          "$TEST_ROOT/tools/bin/uv" --no-config pip freeze --python "$TEST_ROOT/venv-python3.14/bin/python" | \
+            diff - "$release/resolved.txt"
